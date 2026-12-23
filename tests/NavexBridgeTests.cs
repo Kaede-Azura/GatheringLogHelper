@@ -21,15 +21,26 @@ internal static class NavexBridgeTests
         public static Func<Vector3, float, float, Vector3?> NearestPoint = null!;
         public static Func<Vector3, bool, float, Vector3?> PointOnFloor = null!;
         public static Func<List<Vector3>> ListWaypoints = null!;
+        public static Func<bool> GetMovementAllowed = null!;
+        public static Func<int> NumWaypoints = null!;
         public static Action Stop = null!;
         public static Action<List<Vector3>, bool> MoveTo = null!;
         internal readonly Dictionary<string, object> Subscribers;
+        private readonly bool routed;
 
-        public override Type? GetType(string name) => name is "GatherBuddy.Plugin.VNavmesh+Nav"
-            or "GatherBuddy.Plugin.VNavmesh+Query+Mesh" or "GatherBuddy.Plugin.VNavmesh+Path" ? typeof(Gbr) : null;
-
-        internal Gbr(IDalamudPluginInterface pi)
+        public override Type? GetType(string name, bool throwOnError, bool ignoreCase)
         {
+            const string root = "GatherBuddy.Plugin.VNavmesh";
+            if (routed && name == root) return typeof(Router);
+            if (routed && name == root + "+Raw") return typeof(Gbr);
+            string prefix = routed ? root + "+Raw+" : root + "+";
+            return name.StartsWith(prefix, StringComparison.Ordinal) && name[prefix.Length..] is
+                "Nav" or "Query+Mesh" or "Path" ? typeof(Gbr) : null;
+        }
+
+        internal Gbr(IDalamudPluginInterface pi, bool routed = false)
+        {
+            this.routed = routed;
             IsReady = pi.GetIpcSubscriber<bool>(Native + "Nav.IsReady").InvokeFunc;
             PathfindCancelable = pi.GetIpcSubscriber<Vector3, Vector3, bool, CancellationToken, Task<List<Vector3>>>(
                 Native + "Nav.PathfindCancelable").InvokeFunc;
@@ -47,7 +58,20 @@ internal static class NavexBridgeTests
                 ["Path.IsRunning"] = IsRunning.Target!, ["Path.ListWaypoints"] = ListWaypoints.Target!,
                 ["Path.Stop"] = provider, ["Path.MoveTo"] = MoveTo.Target!
             };
+            if (!routed) return;
+            GetMovementAllowed = pi.GetIpcSubscriber<bool>(Native + "Path.GetMovementAllowed").InvokeFunc;
+            NumWaypoints = pi.GetIpcSubscriber<int>(Native + "Path.NumWaypoints").InvokeFunc;
+            Subscribers["Path.GetMovementAllowed"] = GetMovementAllowed.Target!;
+            Subscribers["Path.NumWaypoints"] = NumWaypoints.Target!;
         }
+    }
+
+    // Model GBR's plugin detection before the Raw IPC delegates can be reached.
+    private static class Router
+    {
+        internal static int _cachedBackend;
+        internal static long _backendCacheTicks;
+        internal static int ActiveBackend => _backendCacheTicks == 0 ? 0 : _cachedBackend;
     }
 
     private sealed class Api : INavexApi
@@ -291,6 +315,50 @@ internal static class NavexBridgeTests
             "no release after reload, no unregistering replacement");
         Gbr.Stop();
         Check(nativeStops == 2, "GBR Stop closure returns to native provider");
+
+        pi = DispatchProxy.Create<IDalamudPluginInterface, Host>();
+        host = (Host)pi;
+        pi.GetIpcProvider<ulong, object>("Navex.Plan.Release").RegisterAction(_ => { });
+        host.Gbr = new Gbr(pi, routed: true);
+        api = new Api { Ready = true, State = 2 };
+        bridge = new NavexBridge(pi, api, host.Gbr);
+        var countGate = pi.GetIpcProvider<int>(Private + "Path.NumWaypoints");
+        countGate.RegisterFunc(() => 10);
+        Reject(bridge.Bind, "occupied raw waypoint channel");
+        Check(Router.ActiveBackend == 0 && host.Routed(Native), "no backend change on setup failure");
+        countGate.UnregisterFunc();
+        bridge.Bind();
+        Check(Router.ActiveBackend == 2 && host.Routed(Private) && host.Gbr.Subscribers.Count == 10 &&
+              !pi.GetIpcSubscriber<bool>(Native + "Nav.IsReady").HasFunction, "Navex alone through GBR's router");
+        bool Allowed() => host.Handler<Func<bool>>("Path.GetMovementAllowed")();
+        int Waypoints() => host.Handler<Func<int>>("Path.NumWaypoints")();
+        Start();
+        Check(Allowed() && Waypoints() == 2, "raw navigation reads the current plan");
+        api.State = 4;
+        Check(!Allowed(), "paused Navex plan");
+        Stop();
+        Move([Vector3.UnitY], false);
+        Check(Allowed() && Waypoints() == 0 && api.Current == 0, "allow dismount without reusing a stopped plan");
+        bridge.Unbind();
+        Check(Router.ActiveBackend == 0 && host.Routed(Native) && NavexBridge.Available(pi, routed: true),
+            "release the temporary backend and all ten subscriptions");
+        Router._cachedBackend = 1;
+        Router._backendCacheTicks = 42;
+        Reject(bridge.Bind, "NavReborn takes priority over raw IPC");
+        Check(Router.ActiveBackend == 1 && host.Routed(Native), "do not take over NavReborn");
+        int stopped = 0;
+        bridge.Router!.Disable(() => stopped = Router.ActiveBackend);
+        Check(stopped == 2 && Router._backendCacheTicks == 0, "shutdown never targets a newly loaded NavReborn");
+        Router._cachedBackend = 2;
+        Router._backendCacheTicks = 42;
+        bridge.Bind();
+        bridge.Unbind();
+        Check(Router._backendCacheTicks == 42, "leave a native backend untouched");
+        Router._backendCacheTicks = 0;
+        bridge.Bind();
+        Router._backendCacheTicks = 43;
+        bridge.Unbind();
+        Check(Router._backendCacheTicks == 43, "preserve cache replaced during a leg");
         Console.WriteLine($"PASS: {count} Navex route, caller, ownership, reload and cancellation checks.");
     }
 }

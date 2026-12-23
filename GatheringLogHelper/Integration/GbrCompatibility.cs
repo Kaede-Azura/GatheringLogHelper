@@ -60,14 +60,14 @@ internal static class GbrCompatibility
 
         private Type Gbr(string name) => Required(plugin, name);
 
-        private PropertyInfo Property(Type owner, string name, Type? expected, bool write = false, bool shared = false)
+        private PropertyInfo Property(Type owner, string name, Type? expected, bool write = false, bool? shared = false)
         {
             inspecting = $"{owner.Name}.{name}";
             var property = owner.GetProperty(name, Flags);
-            if (property?.GetMethod == null || property.GetMethod.IsStatic != shared ||
+            if (property?.GetMethod == null || shared != null && property.GetMethod.IsStatic != shared ||
                 property.GetIndexParameters().Length != 0 || expected != null && property.PropertyType != expected)
                 throw new Mismatch($"{inspecting} 属性缺失或类型、访问方式已改变");
-            if (write && property.SetMethod?.IsStatic != shared)
+            if (write && property.SetMethod?.IsStatic != property.GetMethod.IsStatic)
                 throw new Mismatch($"{inspecting} 无法写入");
             count++;
             return property;
@@ -99,11 +99,13 @@ internal static class GbrCompatibility
         {
             var auto = Gbr("AutoGather.AutoGather");
             var unstuck = Gbr("AutoGather.Movement.AdvancedUnstuck");
-            var movement = Gbr("AutoGather.Movement.OverrideMovement");
+            var movement = plugin.GetType("GatherBuddy.AutoGather.Helpers.OverrideMovement")
+                ?? Gbr("AutoGather.Movement.OverrideMovement");
             Property(Gbr("AutoGather.AutoGatherConfig"), "NavResetThreshold", typeof(float), write: true);
             Property(auto, "Waiting", typeof(bool));
             Property(auto, "IsPathGenerating", typeof(bool));
-            Property(auto, "IsPathing", typeof(bool));
+            // Read supports both the original instance getter and the new static getter.
+            Property(auto, "IsPathing", typeof(bool), shared: null);
             Property(auto, "CurrentDestination", typeof(Vector3));
             Field(auto, "_advancedUnstuck", unstuck);
             Method(auto, "StopNavigation", typeof(void), false);
@@ -126,9 +128,13 @@ internal static class GbrCompatibility
             // GBR binds these delegates by channel name. Read the raw attribute arguments
             // without constructing an attribute or triggering a subscriber's type initializer.
             var ipc = Gbr("Plugin.EzIPCAttribute");
+            bool routed = NavexBridge.HasRouter(plugin);
+            var subscriberRoot = NavexBridge.SubscriberRoot(routed);
             void Subscriber(string group, string name, Type signature)
             {
-                var owner = Gbr("Plugin.VNavmesh+" + group.Replace('.', '+'));
+                var suffix = group.Replace('.', '+');
+                if (routed) Field(Gbr("Plugin.VNavmesh+" + suffix), name, signature, shared: true);
+                var owner = plugin.GetType(subscriberRoot + suffix) ?? throw new Mismatch($"缺少导航接口 {group}");
                 var field = Field(owner, name, signature, shared: true);
                 var attributes = field.GetCustomAttributesData().Where(a => a.AttributeType == ipc).ToArray();
                 if (attributes is not [{ ConstructorArguments: [{ Value: string channel }, { Value: false }],
@@ -144,6 +150,21 @@ internal static class GbrCompatibility
             Subscriber("Path", "Stop", typeof(Action));
             Subscriber("Path", "IsRunning", typeof(Func<bool>));
             Subscriber("Path", "ListWaypoints", typeof(Func<List<Vector3>>));
+            if (routed)
+            {
+                Subscriber("Path", "GetMovementAllowed", typeof(Func<bool>));
+                Subscriber("Path", "NumWaypoints", typeof(Func<int>));
+                var router = Gbr("Plugin.VNavmesh");
+                var backend = Gbr("Plugin.VNavmesh+NavBackend");
+                Property(router, "ActiveBackend", backend, shared: true);
+                Field(router, "_cachedBackend", typeof(int), shared: true, write: true);
+                Field(router, "_backendCacheTicks", typeof(long), shared: true, write: true);
+                if (!backend.IsEnum || backend.GetEnumUnderlyingType() != typeof(int) ||
+                    Enum.GetName(backend, 0) != "None" || Enum.GetName(backend, NavexBridge.VNavmeshBackend) != "VNavmesh" ||
+                    Field(router, "BackendCacheTtlMs", typeof(long), shared: true) is not { IsLiteral: true } ttl ||
+                    ttl.GetRawConstantValue() is not 1000L)
+                    throw new Mismatch("VNavmesh 导航后端或缓存时限已改变");
+            }
         }
 
         private void Verify()
@@ -216,7 +237,8 @@ internal static class GbrCompatibility
             inspecting = "AutoGatherListsManager.AddList";
             var parameters = manager.GetMethod("AddList", Flags)?.GetParameters();
             if (parameters is not [_, { ParameterType: var folder }] || !folder.IsGenericType ||
-                folder.GetGenericTypeDefinition().FullName != "ElliLib.Filesystem.FileSystem`1+Folder" ||
+                folder.GetGenericTypeDefinition().FullName is not ("ElliLib.Filesystem.FileSystem`1+Folder"
+                    or "GatherBuddy.AutoGather.Lists.FileSystem`1+Folder") ||
                 folder.IsValueType || !folder.GetGenericArguments().SequenceEqual([list]))
                 throw new Mismatch($"{inspecting} 文件夹参数已改变");
             Method(manager, "AddList", typeof(void), false, list, folder);
@@ -232,7 +254,11 @@ internal static class GbrCompatibility
             Method(list, "Add", typeof(bool), false, gatherable, typeof(uint));
             Method(list, "RemoveAt", typeof(void), false, typeof(int));
             Method(list, "SetPreferredLocation", typeof(bool), false, gatherable, location);
-            Method(Gbr("AutoGather.Extensions.GatherableExtensions"), "GetTotalCount", typeof(int), true, gatherable);
+            inspecting = "GatherableExtensions.GetTotalCount";
+            var totalCount = GatherBuddyBridge.TotalCountMethod(Gbr("AutoGather.Extensions.GatherableExtensions"), gatherable);
+            if (totalCount is not { IsGenericMethod: false } || totalCount.ReturnType != typeof(int))
+                throw new Mismatch($"{inspecting} 方法缺失或签名已改变");
+            count++;
 
             var preset = Gbr("AutoGather.ConfigPreset");
             var consumables = Gbr("AutoGather.ConfigPreset+ConsumablesRec");
@@ -243,7 +269,13 @@ internal static class GbrCompatibility
             Property(preset, "GatherableMinGP", typeof(int), write: true);
             Property(preset, "CollectableMinGP", typeof(int), write: true);
             foreach (var name in GatherBuddyBridge.ConsumableNames)
-                Property(consumables, name, consumable);
+            {
+                var type = Property(consumables, name, null).PropertyType;
+                // Newer builds specialize Cordial, but it must still use ActionConfig.Enabled.
+                if (type != consumable && (name != "Cordial" || !consumable.IsAssignableFrom(type) ||
+                    type.GetProperty("Enabled", Flags)?.DeclaringType != action))
+                    throw new Mismatch($"{inspecting} 消耗品类型或开关已改变");
+            }
             if (!action.IsAssignableFrom(consumable) ||
                 Property(consumable, "Enabled", typeof(bool), write: true).DeclaringType != action)
                 throw new Mismatch("ActionConfigConsumable.Enabled 继承关系已改变");

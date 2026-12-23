@@ -11,11 +11,17 @@ namespace GatheringLogHelper.Integration;
 internal sealed class NavexBridge
 {
     private const string Prefix = "GatheringLogHelper.Navex.";
+    private const string VNavmesh = "GatherBuddy.Plugin.VNavmesh";
+    internal const int VNavmeshBackend = 2;
+    internal static bool HasRouter(Assembly gbr) => gbr.GetType(VNavmesh + "+Raw") != null;
+    internal static Backend? GetBackend(Assembly gbr) => HasRouter(gbr) ? new(gbr.GetType(VNavmesh, true)!) : null;
+    internal static string SubscriberRoot(bool routed) => routed ? VNavmesh + "+Raw+" : VNavmesh + "+";
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
     private static readonly string[] Channels =
     [
         "Nav.IsReady", "Nav.PathfindCancelable", "Query.Mesh.NearestPoint", "Query.Mesh.PointOnFloor",
-        "Path.IsRunning", "Path.ListWaypoints", "Path.Stop", "Path.MoveTo"
+        "Path.IsRunning", "Path.ListWaypoints", "Path.Stop", "Path.MoveTo",
+        "Path.GetMovementAllowed", "Path.NumWaypoints"
     ];
 
     private static PropertyInfo ChannelProperty(object handle) =>
@@ -47,6 +53,7 @@ internal sealed class NavexBridge
 
     private readonly IDalamudPluginInterface pi;
     private readonly Assembly gbr;
+    internal Backend? Router { get; }
     private readonly NavexNavigation navigation;
     private readonly List<Binding> bindings = [];
     private readonly int thread = Environment.CurrentManagedThreadId;
@@ -57,15 +64,16 @@ internal sealed class NavexBridge
     {
         this.pi = pi;
         this.gbr = gbr;
+        Router = GetBackend(gbr);
         var release = new Slot(pi.GetIpcSubscriber<ulong, object>("Navex.Plan.Release"), true);
         var original = release.Handler ?? throw new PluginMessageException("Navex 尚未就绪，请稍后重新检查。");
         // A fresh instance can reuse both the plan ID and map epoch.
         navigation = new(api, () => ReferenceEquals(original, release.Handler));
     }
 
-    internal static bool Available(IDalamudPluginInterface pi)
+    internal static bool Available(IDalamudPluginInterface pi, bool routed = false)
     {
-        foreach (var name in Channels)
+        foreach (var name in Channels.AsSpan(0, routed ? Channels.Length : 8))
         {
             var gate = pi.GetIpcSubscriber<object>(Prefix + name);
             if (gate.HasAction || gate.HasFunction) return false;
@@ -76,15 +84,66 @@ internal sealed class NavexBridge
     private static PluginMessageException Conflict() =>
         new("GBR 的 Navex 连接已改变或被占用，请重新检查。");
 
+    // Newer GBR checks its backend before invoking any subscriber. With only Navex
+    // loaded, keep the Raw route active just for the lifetime of our private bindings.
+    // Use the real clock so GBR's own one-second timeout also bounds a missed cleanup.
+    internal sealed class Backend(Type router)
+    {
+        private const BindingFlags Static = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        private readonly PropertyInfo active = router.GetProperty("ActiveBackend", Static)!;
+        private readonly FieldInfo selected = router.GetField("_cachedBackend", Static)!;
+        private readonly FieldInfo ticks = router.GetField("_backendCacheTicks", Static)!;
+        private long? written;
+        private long nextCheck;
+
+        private bool OwnsCache => written is { } stamp && (long)ticks.GetValue(null)! == stamp &&
+            (int)selected.GetValue(null)! == VNavmeshBackend;
+
+        private void SelectRaw(long now)
+        {
+            selected.SetValue(null, VNavmeshBackend);
+            ticks.SetValue(null, now);
+            written = now;
+        }
+
+        internal void Refresh()
+        {
+            long now = Environment.TickCount64;
+            if (now < nextCheck) return;
+            nextCheck = now + 250;
+            int current = Convert.ToInt32(active.GetValue(null));
+            if (current == VNavmeshBackend && !OwnsCache) return; // Native plugin already loaded.
+            if (current is not (0 or VNavmeshBackend)) throw Conflict();
+            SelectRaw(now);
+        }
+
+        // A plugin can load during a zone change, after our last check. Enabled=false
+        // calls Path.Stop unconditionally. Never send that stop to a new backend.
+        internal void Disable(Action disable)
+        {
+            if (Convert.ToInt32(active.GetValue(null)) is 0 or VNavmeshBackend) { disable(); return; }
+            SelectRaw(Environment.TickCount64);
+            try { disable(); }
+            finally { Release(); }
+        }
+
+        internal void Release()
+        {
+            if (OwnsCache) ticks.SetValue(null, 0L); // Let GBR resolve its current plugins again.
+            written = null;
+            nextCheck = 0;
+        }
+    }
+
     private object Subscriber(string name, Type gateType)
     {
         int split = name.LastIndexOf('.');
-        var owner = gbr.GetType("GatherBuddy.Plugin.VNavmesh+" + name[..split].Replace('.', '+'));
+        var owner = gbr.GetType(SubscriberRoot(Router != null) + name[..split].Replace('.', '+'));
         var field = owner?.GetField(name[(split + 1)..], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
         if (field?.GetValue(null) is not Delegate callback || callback.GetInvocationList().Length != 1)
             throw Conflict();
         var target = callback.Target;
-        // EzIPC wraps a parameterless Action in a closure. The other seven
+        // EzIPC wraps a parameterless Action in a closure. The other
         // delegates point directly at InvokeFunc or InvokeAction.
         if (name == "Path.Stop")
             target = target?.GetType().GetField("provider", Instance)?.GetValue(target);
@@ -96,7 +155,7 @@ internal sealed class NavexBridge
 
     internal void Bind()
     {
-        if (Bound || !Available(pi)) throw Conflict();
+        if (Bound || !Available(pi, Router != null)) throw Conflict();
         navigation.Tick(false);
         try
         {
@@ -122,6 +181,14 @@ internal sealed class NavexBridge
             Register(stop, stop.RegisterAction, () => { Invoke(stop, () => { navigation.Stop(); return true; }); }, true);
             Register(move, move.RegisterAction, (List<Vector3> path, bool fly) =>
                 { Invoke(move, () => { navigation.Move(path, fly); return true; }); }, true);
+            if (Router != null)
+            {
+                var allowed = pi.GetIpcProvider<bool>(Prefix + Channels[8]);
+                var count = pi.GetIpcProvider<int>(Prefix + Channels[9]);
+                Register(allowed, allowed.RegisterFunc, () => Invoke(allowed, () => navigation.MovementAllowed));
+                Register(count, count.RegisterFunc, () => Invoke(count, () => navigation.Waypoints().Count));
+                Router.Refresh();
+            }
             Bound = true;
         }
         catch
@@ -174,6 +241,7 @@ internal sealed class NavexBridge
             throw fault as PluginMessageException ?? new PluginMessageException("Navex 操作失败，已停止。请检查导航状态。", fault);
         foreach (var binding in bindings)
             if (!binding.OwnsHandler || !binding.Routed) throw Conflict();
+        if (Bound) Router?.Refresh();
         navigation.Tick(hasDestination);
     }
 
@@ -186,6 +254,8 @@ internal sealed class NavexBridge
         finally
         {
             Exception? failure = null;
+            try { Router?.Release(); }
+            catch (Exception ex) { failure = ex; }
             foreach (var binding in bindings)
             {
                 try

@@ -12,7 +12,8 @@ internal static class GbrCompatibilityTests
 {
     private const string Auto = "GatherBuddy.AutoGather.AutoGather";
     private const string ListType = "GatherBuddy.AutoGather.Lists.AutoGatherList";
-    private const string Nav = "GatherBuddy.Plugin.VNavmesh/";
+    private const string ListManager = "GatherBuddy.AutoGather.Lists.AutoGatherListsManager";
+    private const string Nav = "GatherBuddy.Plugin.VNavmesh";
 
     private sealed class PluginContext(string directory, string api) : AssemblyLoadContext(isCollectible: true)
     {
@@ -39,6 +40,21 @@ internal static class GbrCompatibilityTests
         resolver.AddSearchDirectory(api);
         resolver.AddSearchDirectory(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
         var reports = new HashSet<object>(ReferenceEqualityComparer.Instance);
+
+        // Locate the live subscribers and steering type by structure, independently of version.
+        using var installedImage = new MemoryStream(original, writable: false);
+        using var installed = ModuleDefinition.ReadModule(installedImage);
+        var movement = installed.GetType("GatherBuddy.AutoGather.Movement.AdvancedUnstuck").Fields
+            .Single(f => f.Name == "_movementController").FieldType.FullName;
+        bool raw = installed.GetType(Nav + "/Raw") != null;
+        var subscribers = raw ? Nav + "/Raw/" : Nav + "/";
+
+        FieldDefinition Subscriber(ModuleDefinition m, string group, string name) =>
+            m.GetType(subscribers + group).Fields.Single(f => f.Name == name);
+
+        static MethodDefinition TotalCount(ModuleDefinition m) =>
+            m.GetType("GatherBuddy.AutoGather.Extensions.GatherableExtensions").Methods
+                .Single(x => x.Name == "GetTotalCount" && x.Parameters.Count == 1);
 
         void Inspect(string test, string? member = null, Action<ModuleDefinition>? change = null,
             string? missingRecovery = null, string? missingNavex = null)
@@ -104,12 +120,25 @@ internal static class GbrCompatibilityTests
         Inspect("ambiguous overload", "AddList", m =>
         {
             var extra = new MethodDefinition("AddList", Mono.Cecil.MethodAttributes.Public, m.TypeSystem.Void);
-            m.GetType("GatherBuddy.AutoGather.Lists.AutoGatherListsManager").Methods.Add(extra);
+            m.GetType(ListManager).Methods.Add(extra);
             extra.Body.GetILProcessor().Emit(OpCodes.Ret);
         });
-        Inspect("return type", "GetTotalCount", m =>
-            m.GetType("GatherBuddy.AutoGather.Extensions.GatherableExtensions").Methods
-                .Single(x => x.Name == "GetTotalCount").ReturnType = m.TypeSystem.UInt32);
+        Inspect("unrelated generic folder", "AddList", m =>
+        {
+            var folder = new GenericInstanceType(m.ImportReference(typeof(List<>)));
+            folder.GenericArguments.Add(m.GetType(ListType));
+            m.GetType(ListManager).Methods.Single(x => x.Name == "AddList").Parameters[1].ParameterType = folder;
+        });
+        Inspect("missing single-argument count", "GetTotalCount", m => TotalCount(m).Name = "Replaced");
+        Inspect("wrong count parameter", "GetTotalCount", m => TotalCount(m).Parameters[0].ParameterType = m.TypeSystem.Object);
+        Inspect("wrong count return type", "GetTotalCount", m => TotalCount(m).ReturnType = m.TypeSystem.UInt32);
+        Inspect("cordial is no longer a consumable", "Cordial", m =>
+        {
+            var cordial = m.GetType("GatherBuddy.AutoGather.ConfigPreset/ConsumablesRec").Properties
+                .Single(x => x.Name == "Cordial");
+            var action = m.GetType("GatherBuddy.AutoGather.ConfigPreset/ActionConfig");
+            cordial.PropertyType = cordial.GetMethod.ReturnType = cordial.SetMethod.Parameters[0].ParameterType = action;
+        });
         Inspect("no default constructor", "AutoGatherList", m =>
             m.GetType(ListType).Methods.Single(x => x.Name == ".ctor" && !x.HasParameters)
                 .Parameters.Add(new ParameterDefinition(m.TypeSystem.Int32)));
@@ -130,7 +159,7 @@ internal static class GbrCompatibilityTests
             call.Operand = auto.Methods.Single(x => x.Name == "CloseGatheringAddons");
         });
         Inspect("optional steering target changed", change: m =>
-            m.GetType("GatherBuddy.AutoGather.Movement.OverrideMovement").Fields
+            m.GetType(movement).Fields
                 .Single(x => x.Name == "DesiredPosition").IsInitOnly = true, missingRecovery: "DesiredPosition");
         Inspect("optional path generation guard removed", change: m =>
             m.GetType(Auto).Properties.Single(x => x.Name == "IsPathGenerating").Name = "Replaced",
@@ -146,20 +175,28 @@ internal static class GbrCompatibilityTests
                 option.SetMethod = null;
             }, missingNavex: setting);
         Inspect("Navex pathfinder lost cancellation", change: m =>
-            m.GetType(Nav + "Nav").Fields.Single(f => f.Name == "PathfindCancelable").FieldType =
-                m.GetType(Nav + "Nav").Fields.Single(f => f.Name == "Pathfind").FieldType,
+            Subscriber(m, "Nav", "PathfindCancelable").FieldType = Subscriber(m, "Nav", "Pathfind").FieldType,
             missingNavex: "PathfindCancelable");
         Inspect("Navex movement changed channel", change: m =>
-            m.GetType(Nav + "Path").Fields.Single(f => f.Name == "MoveTo").CustomAttributes.Single()
+            Subscriber(m, "Path", "MoveTo").CustomAttributes.Single()
                 .ConstructorArguments[0] = new CustomAttributeArgument(m.TypeSystem.String, "vnavmesh.Path.Move"),
             missingNavex: "MoveTo");
         Inspect("Navex stop now adds a prefix", change: m =>
-            m.GetType(Nav + "Path").Fields.Single(f => f.Name == "Stop").CustomAttributes.Single()
+            Subscriber(m, "Path", "Stop").CustomAttributes.Single()
                 .ConstructorArguments[1] = new CustomAttributeArgument(m.TypeSystem.Boolean, true),
             missingNavex: "Stop");
         Inspect("Navex mesh query lost IPC binding", change: m =>
-            m.GetType(Nav + "Query/Mesh").Fields.Single(f => f.Name == "NearestPoint").CustomAttributes.Clear(),
+            Subscriber(m, "Query/Mesh", "NearestPoint").CustomAttributes.Clear(),
             missingNavex: "NearestPoint");
+        if (raw)
+        {
+            foreach (var name in new[] { "GetMovementAllowed", "NumWaypoints" })
+                Inspect($"Navex lost raw {name} binding", change: m =>
+                    Subscriber(m, "Path", name).CustomAttributes.Clear(), missingNavex: name);
+            foreach (var name in new[] { "_cachedBackend", "_backendCacheTicks" })
+                Inspect($"Navex cannot override {name}", change: m =>
+                    m.GetType(Nav).Fields.Single(f => f.Name == name).IsInitOnly = true, missingNavex: name);
+        }
         Inspect("fresh reload");
         Console.WriteLine($"PASS: GBR metadata and per-assembly cache across {reports.Count} isolated loads.");
     }

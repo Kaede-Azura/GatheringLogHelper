@@ -8,7 +8,7 @@ namespace GatheringLogHelper.Integration;
 internal sealed class NavexNavigation(INavexApi api, Func<bool> sameProvider)
 {
     private const int Hybrid = 0, Ground = 1;
-    private const int Planning = 1, Ready = 2;
+    private const int Planning = 1, Ready = 2, Paused = 4;
     private sealed record Request(Vector3 From, Vector3 To, bool Fly, CancellationToken Token)
     {
         internal readonly TaskCompletionSource<List<Vector3>> Completion =
@@ -38,6 +38,9 @@ internal sealed class NavexNavigation(INavexApi api, Func<bool> sameProvider)
     internal bool IsReady { get { CheckProvider(); return api.Ready; } }
     internal bool Running => moving is { } plan && sameProvider() &&
         api.Epoch == plan.Epoch && api.Current == plan.Id;
+
+    // GBR checks this even after Path.Stop, while landing and dismounting.
+    internal bool MovementAllowed => !Running || api.Info(moving!.Id).State != Paused;
 
     internal Vector3? Nearest(Vector3 point, float horizontal, float vertical) =>
         IsReady ? api.Nearest(point, new(horizontal, vertical, horizontal)) : null;

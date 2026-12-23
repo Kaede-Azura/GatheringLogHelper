@@ -29,13 +29,18 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         ["Cordial", "Food", "Potion", "Manual", "SquadronManual", "SquadronPass"];
     private const string GatheringEnabled = "GBR 自动采集处于开启状态，无法开始。请先关闭 GBR 自动采集。";
     private const string BusyWithOtherTask = "GBR 正在为制作采集素材或交付收藏品。请先停止这些任务再开始。";
+    private const string NavRebornConflict = "GBR 会优先使用 NavReborn。请先停用 NavReborn，再重新检查。";
     private Session? session;
     private ICallGateSubscriber<bool>? nativeMoving, nativePlanning;
     private ICallGateSubscriber<ulong>? navexPlan;
+    private ICallGateSubscriber<object>? navRebornStop;
 
     // These handles stay on the original channels, including while GBR is routed to Navex.
     private string? MovementConflict(NavigationProvider owned = NavigationProvider.None)
     {
+        if (session?.Router != null &&
+            (navRebornStop ??= pi.GetIpcSubscriber<object>("NavReborn.Move.Stop")).HasAction)
+            return NavRebornConflict;
         if (owned != NavigationProvider.Vnavmesh)
         {
             nativeMoving ??= pi.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning");
@@ -120,8 +125,13 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             var report = GbrCompatibility.Check(assembly);
             if (report.Issue != null)
                 return status.Incompatible(version, report.Issue);
+            // GBR's router would otherwise send even Path.Stop to NavReborn first.
+            bool routed = NavexBridge.HasRouter(assembly);
+            if (routed && pi.InstalledPlugins.Any(p => p.IsLoaded &&
+                string.Equals(p.InternalName, "NavReborn", StringComparison.OrdinalIgnoreCase)))
+                return status with { Conflict = NavRebornConflict };
             if (status.Navex == DependencyState.Ready &&
-                (report.NavexIssue != null || session?.Navex?.Bound != true && !NavexBridge.Available(pi)))
+                (report.NavexIssue != null || session?.Navex?.Bound != true && !NavexBridge.Available(pi, routed)))
             {
                 status = status.WithNavigation(status.Vnavmesh, DependencyState.InterfaceUnavailable, preferred);
             }
@@ -361,6 +371,7 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         private nint restoreQuickGather;
         public object Auto { get; }
         public NavexBridge? Navex { get; }
+        public NavexBridge.Backend? Router { get; }
         public NavigationProvider Provider => Navex == null ? NavigationProvider.Vnavmesh : NavigationProvider.Navex;
         public NavigationControl? Recovery { get; }
         public bool OwnsRun { get; set; }
@@ -375,7 +386,9 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             context = AssemblyLoadContext.GetLoadContext(assembly)!;
             root = assembly.GetType("GatherBuddy.GatherBuddy", true)!;
             Auto = Read(root, "AutoGather");
-            if (GbrCompatibility.Check(assembly).RecoveryIssue == null)
+            var report = GbrCompatibility.Check(assembly);
+            if (report.NavexIssue == null) Router = navex?.Router ?? NavexBridge.GetBackend(assembly);
+            if (report.RecoveryIssue == null)
                 Recovery = new NavigationControl(Auto, navex);
             plugin = Field(Auto, "_plugin");
             manager = Field(plugin, "AutoGatherListsManager");
@@ -452,7 +465,8 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
                         new InvalidOperationException($"GBR 不支持在采集点 {baseId} 采集 {itemId}。"));
 
             var ext = root.Assembly.GetType("GatherBuddy.AutoGather.Extensions.GatherableExtensions", true)!;
-            int count = (int)Call(ext, "GetTotalCount", item)!;
+            var gatherable = item.GetType().Assembly.GetType("GatherBuddy.Interfaces.IGatherable", true)!;
+            int count = (int)TotalCountMethod(ext, gatherable)!.Invoke(null, [item])!;
             if (count < 0 || quantity == 0 || (long)count + quantity > 999999)
                 throw new PluginMessageException("GBR 库存或目标数量超出有效范围，已停止。请核对库存后重试。");
             goal = (uint)count + quantity;
@@ -532,7 +546,12 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             {
                 Recovery?.Release();
                 // Use the captured object for shutdown, never a new IPC provider after reload.
-                if (Enabled) Property(Auto, "Enabled").SetValue(Auto, false);
+                if (Enabled)
+                {
+                    void Disable() => Property(Auto, "Enabled").SetValue(Auto, false);
+                    if (Router != null) Router.Disable(Disable);
+                    else Disable();
+                }
                 if (Enabled || Busy)
                     throw new PluginMessageException("GBR 尚未完全停止，已停止采集。请确认 GBR 停止后重试。");
                 // Enabled=false resets ActiveItemList but leaves this per-node cache.
@@ -590,6 +609,11 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
     }
 
     private const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+    // GBR also exposes a two-argument overload for explicitly choosing retainer inventory.
+    internal static MethodInfo? TotalCountMethod(Type extensions, Type gatherable) =>
+        extensions.GetMethod("GetTotalCount", BindingFlags.Static | BindingFlags.Public |
+            BindingFlags.NonPublic | BindingFlags.ExactBinding, [gatherable]);
+
     private static PropertyInfo Property(object obj, string name) =>
         (obj as Type ?? obj.GetType()).GetProperty(name, Flags) ?? throw new MissingMemberException(name);
 
