@@ -86,15 +86,17 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: GLH-v${{ steps.build.outputs.version }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: GatheringLogHelper-v${{ steps.build.outputs.version }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: GatheringLogHelper/bin/Release/GatheringLogHelper/latest.zip
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
 
   release:
-    name: Publish to DalamudPlugins
+    name: Publish plugin release
     needs: build
+    permissions:
+      contents: write
     if: >-
       github.repository == 'Kaede-Azura/GatheringLogHelper' &&
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -118,7 +120,7 @@ jobs:
 
       - name: Verify and publish latest.zip
         env:
-          GH_TOKEN: ${{ secrets.GLH_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
           LATEST_SHA256: ${{ needs.build.outputs.latest }}
         run: python3 .github/scripts/release.py

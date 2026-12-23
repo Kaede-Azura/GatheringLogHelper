@@ -291,7 +291,7 @@ internal sealed partial class MainWindow
         NoticeText(("本项目", null), ("免费提供", RightColor),
             ("，请从项目官方渠道获取。切勿购买、倒卖或使用来路不明的修改版。", null));
         if (host is { IsDev: false } && host.Manifest.RepoUrl is { } repo &&
-            repo == "https://github.com/Kaede-Azura/DalamudPlugins")
+            repo == "https://github.com/Kaede-Azura/GatheringLogHelper")
         {
             if (Button("项目主页", false, 104 * U)) Dalamud.Utility.Util.OpenLink(repo);
             Tip("在浏览器中打开 GitHub 项目主页。");

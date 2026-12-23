@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 
-REPO = "Kaede-Azura/DalamudPlugins"
+REPO = "Kaede-Azura/GatheringLogHelper"
 API = f"repos/{REPO}"
 
 
@@ -37,13 +37,24 @@ def find_release(tag):
         page += 1
 
 
+def verify_tag(tag, sha):
+    ref = api(f"{API}/git/ref/tags/{tag}")
+    target = ref["object"]
+    if target["type"] == "tag":
+        target = api(f"{API}/git/tags/{target['sha']}")["object"]
+    if ref["ref"] != f"refs/tags/{tag}" or target["type"] != "commit" or target["sha"] != sha:
+        raise RuntimeError(f"{tag} does not point to the build commit")
+
+
 def publish(version, directory, sha):
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise RuntimeError("Invalid version or source commit")
-    if os.environ.get("GITHUB_REF") != f"refs/tags/v{version}":
-        raise RuntimeError("Expected a v<version> source tag matching the package version")
+    tag = f"v{version}"
+    if (os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or os.environ.get("GITHUB_REF") != f"refs/tags/{tag}"):
+        raise RuntimeError("Expected a matching version tag pushed to the plugin repository")
     if not os.environ.get("GH_TOKEN", "").strip():
-        raise RuntimeError("Set GH_TOKEN for the release repository")
+        raise RuntimeError("Missing GitHub Actions token")
     package = directory / "latest.zip"
     if (directory.is_symlink() or not directory.is_dir() or {p.name for p in directory.iterdir()} != {package.name}
             or package.is_symlink() or not package.is_file() or not package.stat().st_size):
@@ -52,19 +63,19 @@ def publish(version, directory, sha):
     if digest != os.environ.get("LATEST_SHA256", "").lower():
         raise RuntimeError("Build checksum mismatch for latest.zip")
 
-    tag = f"GLH-v{version}"
-    title = f"Gathering Log Helper v{version}"
-    source = f"https://github.com/Kaede-Azura/GatheringLogHelper/tree/{sha}"
+    title = f"Gathering Log Helper {tag}"
+    source = f"https://github.com/{REPO}/tree/{sha}"
     body = f"[插件源码]({source}) · [使用说明]({source}#readme)"
     repo = api(API)
-    if (repo["id"] != 1508282042 or repo["full_name"] != REPO or repo["archived"]
+    if (repo["id"] != 1508282124 or repo["full_name"] != REPO or repo["archived"]
             or repo["visibility"] != "public" or repo["default_branch"] != "main"):
         raise RuntimeError("Unexpected release repository")
+    verify_tag(tag, sha)
 
     def needs_upload(release):
-        if (release["author"]["login"] != "Kaede-Azura" or release["tag_name"] != tag
+        if (release["author"]["login"] not in ("github-actions[bot]", "Kaede-Azura") or release["tag_name"] != tag
                 or release["name"] != title or release["prerelease"]
-                or (release["draft"] and (release["target_commitish"] != "main" or release["body"] != body))):
+                or (release["draft"] and release["body"] != body)):
             raise RuntimeError(f"Unexpected release metadata for {tag}")
         assets = release["assets"]
         if not assets:
@@ -79,12 +90,9 @@ def publish(version, directory, sha):
 
     release = find_release(tag)
     if release is None:
-        refs = api(f"{API}/git/matching-refs/tags/{tag}")
-        if any(ref["ref"] == f"refs/tags/{tag}" for ref in refs):
-            raise RuntimeError(f"Tag exists without a release: {tag}")
         release = api(f"{API}/releases", "POST", {
-            "tag_name": tag, "name": title, "target_commitish": "main",
-            "draft": True, "prerelease": False, "make_latest": "false",
+            "tag_name": tag, "name": title, "target_commitish": sha,
+            "draft": True, "prerelease": False,
             "body": body,
         })
 
@@ -95,7 +103,8 @@ def publish(version, directory, sha):
     if needs_upload(release):
         raise RuntimeError(f"Missing upload for {tag}")
     if release["draft"]:
-        release = api(endpoint, "PATCH", {"draft": False, "make_latest": "false"})
+        verify_tag(tag, sha)
+        release = api(endpoint, "PATCH", {"draft": False, "make_latest": "true"})
     if release["draft"] or needs_upload(release):
         raise RuntimeError(f"Publication failed for {tag}")
     print(release["html_url"])
