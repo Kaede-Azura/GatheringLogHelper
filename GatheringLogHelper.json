@@ -1,0 +1,17 @@
+{
+  "Author": "Kaede",
+  "Name": "Gathering Log Helper",
+  "InternalName": "GatheringLogHelper",
+  "AssemblyVersion": "0.2.0.29",
+  "RepoUrl": "https://github.com/Kaede-Azura/DalamudPlugins",
+  "Description": "补全采矿工和园艺工的采集笔记，追踪采集成就进度。自动采集需要 GatherBuddy Reborn，寻路插件可选 vnavmesh 或 Navex。",
+  "Punchline": "伐遍世界，镐不停歇",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "LoadPriority": 0,
+  "Tags": [
+    "Gathering",
+    "MIN",
+    "BTN"
+  ]
+}
