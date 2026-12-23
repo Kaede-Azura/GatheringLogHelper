@@ -1,4 +1,4 @@
-"""Publish verified GLH packages. Catalog commits are reviewed and signed separately."""
+"""Publish a verified GLH tag. Catalog commits are reviewed and signed separately."""
 
 import hashlib
 import json
@@ -10,7 +10,6 @@ from pathlib import Path
 
 REPO = "Kaede-Azura/DalamudPlugins"
 API = f"repos/{REPO}"
-PACKAGES = ("latest.zip", "Source.zip")
 
 
 def api(path, method="GET", data=None):
@@ -41,62 +40,66 @@ def find_release(tag):
 def publish(version, directory, sha):
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise RuntimeError("Invalid version or source commit")
+    if os.environ.get("GITHUB_REF") != f"refs/tags/v{version}":
+        raise RuntimeError("Expected a v<version> source tag matching the package version")
+    if not os.environ.get("GH_TOKEN", "").strip():
+        raise RuntimeError("Set GH_TOKEN for the release repository")
+    package = directory / "latest.zip"
+    if (directory.is_symlink() or not directory.is_dir() or {p.name for p in directory.iterdir()} != {package.name}
+            or package.is_symlink() or not package.is_file() or not package.stat().st_size):
+        raise RuntimeError("Expected only a non-empty latest.zip")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    if digest != os.environ.get("LATEST_SHA256", "").lower():
+        raise RuntimeError("Build checksum mismatch for latest.zip")
+
     tag = f"GLH-v{version}"
     title = f"Gathering Log Helper v{version}"
-    expected = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in PACKAGES}
+    source = f"https://github.com/Kaede-Azura/GatheringLogHelper/tree/{sha}"
+    body = f"[插件源码]({source}) · [使用说明]({source}#readme)"
     repo = api(API)
     if (repo["id"] != 1508282042 or repo["full_name"] != REPO or repo["archived"]
             or repo["visibility"] != "public" or repo["default_branch"] != "main"):
         raise RuntimeError("Unexpected release repository")
 
-    def missing(release):
+    def needs_upload(release):
         if (release["author"]["login"] != "Kaede-Azura" or release["tag_name"] != tag
                 or release["name"] != title or release["prerelease"]
-                or (release["draft"] and release["target_commitish"] != "main")):
+                or (release["draft"] and (release["target_commitish"] != "main" or release["body"] != body))):
             raise RuntimeError(f"Unexpected release metadata for {tag}")
-        remaining = dict(expected)
-        for asset in release["assets"]:
-            digest = remaining.pop(asset["name"], None)
-            if not digest or asset["state"] != "uploaded" or asset["digest"] != f"sha256:{digest}":
-                raise RuntimeError(f"Unexpected or changed asset on {tag}. Use a new version for changed files.")
-        if remaining and not release["draft"]:
+        assets = release["assets"]
+        if not assets:
+            if release["draft"]:
+                return True
             raise RuntimeError(f"Incomplete published release: {tag}")
-        return remaining
+        asset = assets[0]
+        if (len(assets) != 1 or asset["name"] != package.name or asset["state"] != "uploaded"
+                or asset["size"] != package.stat().st_size or asset.get("digest") != f"sha256:{digest}"):
+            raise RuntimeError(f"Unexpected or changed asset on {tag}. Use a new version for changed files.")
+        return False
 
     release = find_release(tag)
     if release is None:
         refs = api(f"{API}/git/matching-refs/tags/{tag}")
         if any(ref["ref"] == f"refs/tags/{tag}" for ref in refs):
             raise RuntimeError(f"Tag exists without a release: {tag}")
-        source = f"https://github.com/Kaede-Azura/GatheringLogHelper/tree/{sha}"
         release = api(f"{API}/releases", "POST", {
             "tag_name": tag, "name": title, "target_commitish": "main",
             "draft": True, "prerelease": False, "make_latest": "false",
-            "body": f"[插件源码]({source}) · [使用说明]({source}#readme)",
+            "body": body,
         })
 
     endpoint = f"{API}/releases/{release['id']}"
-    for name in missing(release):
-        upload(tag, directory / name)
+    if needs_upload(release):
+        upload(tag, package)
     release = api(endpoint)
-    if missing(release):
-        raise RuntimeError(f"Missing uploads for {tag}")
+    if needs_upload(release):
+        raise RuntimeError(f"Missing upload for {tag}")
     if release["draft"]:
         release = api(endpoint, "PATCH", {"draft": False, "make_latest": "false"})
-    if release["draft"] or missing(release):
+    if release["draft"] or needs_upload(release):
         raise RuntimeError(f"Publication failed for {tag}")
     print(release["html_url"])
 
 
 if __name__ == "__main__":
-    if not os.environ.get("GH_TOKEN"):
-        raise SystemExit("Set GLH_RELEASE_TOKEN for the release repository")
-    folder = Path("packages")
-    if {p.name for p in folder.iterdir()} != set(PACKAGES):
-        raise SystemExit("Expected only latest.zip and Source.zip")
-    for name in PACKAGES:
-        path = folder / name
-        digest = os.environ[path.stem.upper() + "_SHA256"]
-        if path.is_symlink() or not path.stat().st_size or hashlib.sha256(path.read_bytes()).hexdigest() != digest.lower():
-            raise SystemExit(f"Build checksum mismatch for {name}")
-    publish(os.environ["VERSION"], folder, os.environ["GITHUB_SHA"])
+    publish(os.environ["VERSION"], Path("packages"), os.environ["GITHUB_SHA"])

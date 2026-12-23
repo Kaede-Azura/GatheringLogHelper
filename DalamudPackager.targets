@@ -1,0 +1,9 @@
+<Project>
+  <!-- Package only runtime files, even if older builds remain in the output directory. -->
+  <Target Name="PackagePlugin" AfterTargets="Build">
+    <DalamudPackager ProjectDir="$(ProjectDir)" OutputPath="$(OutputPath)"
+                     AssemblyName="$(AssemblyName)" MakeZip="$([System.String]::Equals('$(Configuration)', 'Release'))"
+                     HandleImages="false"
+                     Include="$(AssemblyName).dll;$(AssemblyName).deps.json;$(AssemblyName).json;LICENSE;images/icon.png" />
+  </Target>
+</Project>

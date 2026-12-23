@@ -1,11 +1,12 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Dalamud.CN.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="bridge/**/*.cs" />
+    <PackageReference Remove="DalamudPackager" />
     <ProjectReference Include="..\GatheringLogHelper.csproj"/>
-    <Reference Update="@(ApiLibrary)" Private="true"/>
-    <Reference Include="Mono.Cecil" HintPath="$(DalamudLibPath)\Mono.Cecil.dll" Private="true"/>
+    <Reference Include="Mono.Cecil" />
+    <Reference Update="@(Reference)" Private="true" />
   </ItemGroup>
 </Project>
