@@ -1,4 +1,4 @@
-# <img src="images/icon.png" width="48" alt=""> Gathering Log Helper
+# <img src="GatheringLogHelper/images/icon.png" width="48" alt=""> Gathering Log Helper
 
 > 伐遍世界，镐不停歇
 

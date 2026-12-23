@@ -3,7 +3,6 @@
     <Version>0.2.0.29</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
-    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;dist/**</DefaultItemExcludes>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <DebugType>none</DebugType>
@@ -11,7 +10,8 @@
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="LICENSE;images/icon.png" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="images/icon.png" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="images/title-64.png" LogicalName="GLH.TitleIcon" />
     <InternalsVisibleTo Include="GatheringLogHelper.Tests" />
   </ItemGroup>

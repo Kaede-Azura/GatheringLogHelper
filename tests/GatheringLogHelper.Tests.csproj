@@ -5,7 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Remove="DalamudPackager" />
-    <ProjectReference Include="..\GatheringLogHelper.csproj"/>
+    <ProjectReference Include="../GatheringLogHelper/GatheringLogHelper.csproj" />
     <Reference Include="Mono.Cecil" />
     <Reference Update="@(Reference)" Private="true" />
   </ItemGroup>

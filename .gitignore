@@ -26,8 +26,8 @@ dist/
 *.slnx
 
 # Only the files used by this project's build and checks belong in Git.
-!/DalamudPackager.targets
-!/GatheringLogHelper.csproj
+!/GatheringLogHelper/DalamudPackager.targets
+!/GatheringLogHelper/GatheringLogHelper.csproj
 !/tests/GatheringLogHelper.Tests.csproj
 /.github/*
 !/.github/scripts/
