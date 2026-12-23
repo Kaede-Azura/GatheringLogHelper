@@ -32,8 +32,8 @@ internal static class SessionTests
             new(10, m, "M1", 1, null), new(11, m, "M2", 2, null),
             new(12, b, "B1", 1, null), new(13, b, "B2", 2, null)
         ];
-        var both = new SessionGoal(new(), log, tiers);
-        var advance = new SessionGoal(new() { ContinueNext = true }, log, tiers);
+        var both = new SessionGoal(new() { ContinueNext = false }, log, tiers);
+        var advance = new SessionGoal(new(), log, tiers);
         Check(both is { MinerTarget: 1, BotanistTarget: 1, Remaining: 2 } &&
             both.Quota(m) == 1 && both.Quota(b) == 1 && !both.Filter.Accept(log[4]), "shared excluded, separate quotas");
         log[0] = log[0] with { Gathered = true };
@@ -43,9 +43,9 @@ internal static class SessionTests
         log[2] = log[2] with { Gathered = true };
         both.Refresh(log, tiers);
         advance.Refresh(log, tiers);
-        Check(both.Remaining == 0 && !both.Advance(log, tiers), "stop by default after both tiers");
+        Check(both.Remaining == 0 && !both.Advance(log, tiers), "stop after both tiers when continuation is disabled");
         Check(advance.Advance(log, tiers) && advance is { MinerTarget: 2, BotanistTarget: 2, Remaining: 2 } &&
-            !advance.Advance(log, tiers), "continue once, only when reached");
+            !advance.Advance(log, tiers), "continue by default once both targets have been reached");
         var done = log.Select(e => e with { Gathered = true }).ToArray();
         advance.Refresh(done, tiers);
         Check(!advance.Advance(done, tiers) && advance.Remaining == 0, "end of tiers cannot loop");
@@ -358,8 +358,8 @@ internal static class SessionTests
             Check(Routes.Plan(withTimed, timedFirst, here, new(), 0).Select(r => r.Node.BaseId)
                     .SequenceEqual([7u, 1u, 2u, 9u, 15u]) &&
                 Routes.Plan(withTimed, goal.Filter, here, new(), 0).First().Node == regular &&
-                Routes.Plan(withTimed, new(), here, new(), 0).First().Node == regular,
-                "timed first preserves regular distance order, nearby compares both kinds together");
+                Routes.Plan(withTimed, new(), here, new(), 0).First().Node == far,
+                "default timed priority preserves regular distance order, nearby compares both kinds together");
             var tie = regular with { Center = new(105, 300) };
             Check(Routes.Plan([Item(1, tie), Item(2, near)], goal.Filter, here, new(), 0).First().Node == near,
                 "equal distances retain timed priority");

@@ -245,16 +245,18 @@ internal sealed partial class MainWindow
             EndLabel(right-V(218,-10),$"{progress}  {run.GoalAdded} / {run.Remaining+run.GoalAdded}",Text,16);
             EndLabel(right-V(218,-32),RunTime,Dim,14);
         }
-        float max=width-405*U;
+        var effective=run.Active?run.Mode:mode;
+        bool showMode=!run.OneNode && effective is (DiscardMode.Safe or DiscardMode.Full);
+        float max=width-(run.Active?405:showMode?426:348)*U;
         Label(label,title,Text,17,max);
         var blocked=run.Active?run.RepairNotice:StartBlock;
         Label(label+V(0,22),blocked??detail,blocked!=null?Warn:Muted,14,max);
-        var effective=run.Active?run.Mode:mode;
-        if(!run.OneNode && effective is (DiscardMode.Safe or DiscardMode.Full))
+        if(showMode)
         {
-            var end=right-V(run.Active?350:167,-22);
+            var end=right-V(run.Active?350:282,-22);
             if(width>=805*U || !run.Active) EndLabel(end,effective==DiscardMode.Full?"完整舍弃":"谨慎舍弃",Warn,15);
         }
+        if(!run.Active) CleanupButton(right+V(-267,11));
         Controls(right+V(-16,29),false);
     }
 

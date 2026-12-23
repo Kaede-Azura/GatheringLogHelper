@@ -9,7 +9,7 @@ internal sealed record Filter(GatheringJob? Job = null, int? Expansion = null, N
 {
     public IReadOnlySet<uint>? Selected { get; init; }
     public IReadOnlySet<uint>? Ignored { get; init; }
-    public bool NearbyFirst { get; init; } = true;
+    public bool NearbyFirst { get; init; }
     public bool SharedAlongside { get; init; }
 
     public bool Accept(GatheringNode n) =>

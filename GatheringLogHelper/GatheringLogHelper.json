@@ -2,7 +2,7 @@
   "Author": "Kaede",
   "Name": "Gathering Log Helper",
   "InternalName": "GatheringLogHelper",
-  "AssemblyVersion": "0.2.0.31",
+  "AssemblyVersion": "0.2.0.32",
   "RepoUrl": "https://github.com/Kaede-Azura/GatheringLogHelper",
   "IconUrl": "https://raw.githubusercontent.com/Kaede-Azura/GatheringLogHelper/d0f33133d3df3a66aed7ee6cfe6da6b8f39a7c4d/images/icon.png",
   "Description": "补全采矿工和园艺工的采集笔记，追踪采集成就进度。自动采集需要 GatherBuddy Reborn，寻路插件可选 vnavmesh 或 Navex。",

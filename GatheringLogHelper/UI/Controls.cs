@@ -211,13 +211,24 @@ internal sealed partial class MainWindow
     {
         DrawList.AddRectFilled(pos,pos+size,Col(hovered?Vector4.One:Text),4*U);
     }
-    private bool IconButton(string id, FontAwesomeIcon icon, string tip, float size=28, Vector4? ink=null)
+    private bool IconButton(string id, FontAwesomeIcon icon, string tip, float size=28, Vector4? ink=null, float rotation=0)
     {
         Vector2 at=ImGui.GetCursorScreenPos(), box=V(size,size);
         bool hit=ImGui.InvisibleButton(id,box);
         bool hot=ImGui.IsItemHovered();
         if(hot) DrawList.AddRectFilled(at,at+box,Col(Hover),5*U);
+        int first = rotation == 0 ? 0 : DrawList.VtxBuffer.Size;
         Glyph(at+box*.5f,icon,hot?Text:ink??Muted,15);
+        if (rotation != 0)
+        {
+            // Rotate around the rendered glyph's center, including font offsets and pixel snapping.
+            var quad = DrawList.VtxBuffer.AsSpan()[first..];
+            if (quad.Length == 4)
+            {
+                var transform = Matrix3x2.CreateRotation(rotation, (quad[0].Pos + quad[2].Pos) * .5f);
+                foreach (ref var vertex in quad) vertex.Pos = Vector2.Transform(vertex.Pos, transform);
+            }
+        }
         Tip(tip);
         return hit;
     }

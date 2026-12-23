@@ -127,14 +127,14 @@ internal static class StartupTests
         foreach (var plugins in new IExposedPlugin[][] { [gbr, nav], [gbr, navex], [gbr, nav, navex], [navex, nav, gbr],
                      [gbr, navOff, navex], [gbr, nav, navexOff] })
         {
-            var unselected = StartupStatus.CheckPlugins(plugins, out match);
-            Check(!unselected.Ready && unselected.NavigationAvailable && !unselected.NavigationLoaded &&
-                  unselected.Provider == NavigationProvider.None && unselected.Navigation == DependencyState.Unknown &&
-                  unselected.NavigationSummary == "请选择导航插件" && unselected.Reason == unselected.NavigationSummary &&
-                  ReferenceEquals(match, gbr), "always require a navigation choice, even with just one ready provider");
-            Check((unselected.Vnavmesh == DependencyState.Ready) == plugins.Contains(nav) &&
-                  (unselected.Navex == DependencyState.Ready) == plugins.Contains(navex),
-                "individual provider readiness survives an empty preference");
+            var automatic = StartupStatus.CheckPlugins(plugins, out match);
+            var expected = plugins.Contains(navex) ? NavigationProvider.Navex : NavigationProvider.Vnavmesh;
+            Check(automatic.Ready && automatic.NavigationAvailable && automatic.NavigationLoaded &&
+                  automatic.Provider == expected && automatic.Reason == null && ReferenceEquals(match, gbr),
+                "automatically use the only ready provider or prefer Navex regardless of load order");
+            Check((automatic.Vnavmesh == DependencyState.Ready) == plugins.Contains(nav) &&
+                  (automatic.Navex == DependencyState.Ready) == plugins.Contains(navex),
+                "automatic selection preserves both providers' readiness");
         }
         foreach (var (preferred, name, other) in new[]
                  { (NavigationProvider.Navex, "Navex", "vnavmesh"), (NavigationProvider.Vnavmesh, "vnavmesh", "Navex") })
@@ -142,18 +142,22 @@ internal static class StartupTests
             var selected = StartupStatus.CheckPlugins([gbr, nav, navex], out _, preferred);
             Check(selected.Ready && selected.Provider == preferred && selected.NavigationSummary == $"已选 {name}",
                 $"manual selection of {name} with both providers ready");
-            Check(!selected.WithNavigation(selected.Vnavmesh, selected.Navex).Ready,
-                $"clearing the {name} preference requires a fresh choice");
+            Check(selected.WithNavigation(selected.Vnavmesh, selected.Navex).Provider == NavigationProvider.Navex,
+                $"clearing the {name} preference restores the Navex default");
             foreach (var unavailable in Enum.GetValues<DependencyState>().Where(s => s != DependencyState.Ready))
             {
-                var pinned = preferred == NavigationProvider.Navex
-                    ? selected.WithNavigation(DependencyState.Ready, unavailable, preferred)
-                    : selected.WithNavigation(unavailable, DependencyState.Ready, preferred);
+                var nativeState = preferred == NavigationProvider.Navex ? DependencyState.Ready : unavailable;
+                var navexState = preferred == NavigationProvider.Navex ? unavailable : DependencyState.Ready;
+                var fallback = selected.WithNavigation(nativeState, navexState, preferred);
+                Check(fallback.Ready && fallback.NavigationSummary == $"已选 {other}" &&
+                      fallback.WithNavigation(DependencyState.Ready, DependencyState.Ready, preferred).Provider == preferred,
+                    $"temporarily use {other} while {name} is {unavailable} before starting");
+                var pinned = selected.WithNavigation(nativeState, navexState, preferred, inSession: true);
                 Check(!pinned.Ready && pinned.NavigationAvailable && !pinned.NavigationLoaded &&
                       pinned.Provider == NavigationProvider.None && !pinned.NavigationSummary.Contains("已选") &&
                       pinned.Navigation == unavailable && pinned.NavigationSummary.Contains(name) &&
                       pinned.Reason!.Contains(pinned.NavigationSummary) && !pinned.Reason.Contains(other),
-                    $"pinning {name} blocks fallback when {unavailable} and reports only the selected provider");
+                    $"a running {name} session cannot switch to {other} when {unavailable}");
                 var switched = pinned.WithNavigation(pinned.Vnavmesh, pinned.Navex,
                     preferred == NavigationProvider.Navex ? NavigationProvider.Vnavmesh : NavigationProvider.Navex);
                 Check(switched.Ready && switched.NavigationSummary == $"已选 {other}",
@@ -163,6 +167,14 @@ internal static class StartupTests
                     $"manual {name} diagnostics ignore the other provider");
             }
         }
+        var both = StartupStatus.CheckPlugins([gbr, nav, navex], out _);
+        var noBridge = both.WithNavigation(both.Vnavmesh, DependencyState.InterfaceUnavailable);
+        Check(noBridge.Ready && noBridge.Provider == NavigationProvider.Vnavmesh &&
+            noBridge.WithNavigation(DependencyState.Ready, DependencyState.Ready).Provider == NavigationProvider.Navex,
+            "Navex bridge failure falls back to vnavmesh and rechecking restores automatic priority");
+        Check(noBridge.WithNavigation(DependencyState.Ready, DependencyState.Ready, noBridge.Provider, inSession: true)
+                .Provider == NavigationProvider.Vnavmesh,
+            "Navex becoming available cannot take over an active vnavmesh session");
         var duplicate = StartupStatus.CheckPlugins([gbr, navex, new Stub("Navex"), navexOff], out _);
         Check(!duplicate.Ready && duplicate.Navigation == DependencyState.Duplicate &&
               duplicate.Provider == NavigationProvider.None && duplicate.Reason!.Contains("多个 Navex"),

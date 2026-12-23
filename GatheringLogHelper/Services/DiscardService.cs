@@ -6,8 +6,8 @@ namespace GatheringLogHelper.Services;
 
 internal enum DiscardMode { Off, Preview, Safe, Full }
 
-/// <summary>Processes one confirmed node at a time. No background tasks or automatic retries.</summary>
-internal sealed class DiscardService(IInventoryAccess inventory, Func<long>? clock = null)
+/// <summary>Processes verified gains, without background tasks or automatic retries.</summary>
+internal sealed partial class DiscardService(IInventoryAccess inventory, Func<long>? clock = null)
 {
     private readonly record struct Work(InventoryStack Stack, int Quantity, bool Extended, bool UseMinion = false)
     {
@@ -71,6 +71,7 @@ internal sealed class DiscardService(IInventoryAccess inventory, Func<long>? clo
         bool protectMinions = false)
     {
         if (Busy) throw new PluginMessageException("正在核对上次清理结果，请稍后再开始。");
+        ClearDeferred();
         // Lock this run to the character's list. No profile edit may remove a guard mid-batch.
         protectedIds = protectedItems.ToHashSet();
         catalog.Clear();
@@ -97,7 +98,7 @@ internal sealed class DiscardService(IInventoryAccess inventory, Func<long>? clo
 
     // Only verified receipts for this visit, including repeat yields and sublime rolls.
     internal void Begin(InventorySnapshot before, InventorySnapshot after,
-        IReadOnlyDictionary<uint, int> receipts, DiscardMode mode)
+        IReadOnlyDictionary<uint, int> receipts, DiscardMode mode, bool defer = false)
     {
         Failed = BagChangedBeforeSubmit = SkippedBeforeSubmit = preflightWaiting = false;
         if (Busy)
@@ -127,9 +128,16 @@ internal sealed class DiscardService(IInventoryAccess inventory, Func<long>? clo
                 kind, SlotDetail(stack), stack.ItemId);
         if (mode == DiscardMode.Preview || queue.Count == 0)
         {
+            if (defer && mode == DiscardMode.Preview) Remember(before, after);
+            else ObserveBags(after);
             Finish(mode == DiscardMode.Preview ? $"仅预览，可清理 {queue.Count} 组" : "没有符合条件的新增物品");
             return;
         }
+        StartBatch(after);
+    }
+
+    private void StartBatch(InventorySnapshot after)
+    {
         expected = after;
         Status = $"待清理 {queue.Count} 组";
         nextAction = now() + 250;
@@ -227,10 +235,12 @@ internal sealed class DiscardService(IInventoryAccess inventory, Func<long>? clo
         Status = reason;
     }
 
-    internal void Tick(bool sessionVerified, bool dialog = false, bool pauseRequested = false)
+    internal void Tick(bool sessionVerified, bool dialog = false, bool pauseRequested = false,
+        IReadOnlySet<uint>? currentProtection = null)
     {
         if (expected == null)
             return;
+        if (currentProtection != null) protectedIds.UnionWith(currentProtection);
         var time = now();
         if (!sessionVerified || time >= deadline && (!preflightWaiting || submitted != null))
         {

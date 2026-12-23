@@ -26,7 +26,7 @@ internal sealed partial class MainWindow
     private static readonly (string Name, string Description)[] CleanupChoices =
     [
         ("保留全部", "保留全部采集物品，不进行清理。"),
-        ("仅预览", "按完整舍弃的规则列出清理计划，不使用宠物，也不舍弃物品。"),
+        ("仅预览", "按完整舍弃的规则列出清理计划。"),
         ("谨慎舍弃", CautiousDiscardDescription),
         ("完整舍弃", "舍弃本站新采到且通过核对的物品，包括收藏品、升华素材和与原有库存堆叠的新增数量。"),
     ];
@@ -717,6 +717,7 @@ internal sealed partial class MainWindow
             status.NavigationLoaded ? Accent : Warn);
         ImGui.SameLine();
         ImGui.TextUnformatted("导航插件");
+        Tip("只有一个可用时自动选用。两者都可用时默认使用 Navex，也可以手动切换。");
         ImGui.SameLine(offset);
         Choice("Navex（推荐）", NavigationProvider.Navex, status.Navex);
         ImGui.SameLine(0, 16 * U);
@@ -726,10 +727,10 @@ internal sealed partial class MainWindow
         {
             bool ready = state == DependencyState.Ready;
             ImGui.BeginDisabled(!ready || locked);
-            bool clicked = ImGui.RadioButton(label, ready && p.Navigation == provider);
+            bool clicked = ImGui.RadioButton(label, status.Provider == provider);
             ImGui.EndDisabled();
             if (!ready) Tip(StartupStatus.Describe(state));
-            if (!clicked || !ready || locked || p.Navigation == provider) return;
+            if (!clicked || !ready || locked || status.Provider == provider) return;
             p.Navigation = provider;
             if (!draft) save();
             run.ClearTestResult();

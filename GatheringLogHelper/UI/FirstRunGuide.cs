@@ -27,7 +27,8 @@ internal sealed partial class MainWindow
 
     private string? copiedGuideItem;
     private long guideCopiedUntil;
-    private bool CanOpenGuide => !run.Active && run.Equipping == null && StartRequested == null && EquipRequested == null;
+    private bool CanOpenGuide => !run.Active && cleanupStep == CleanupStep.Closed &&
+        run.Equipping == null && StartRequested == null && EquipRequested == null;
 
     public void OpenGuide()
     {

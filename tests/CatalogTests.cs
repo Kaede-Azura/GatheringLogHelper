@@ -285,7 +285,7 @@ internal static class CatalogTests
         var entries = rows.Where(e => e.Name is "胡桃" or "橡树枝" or "橡木原木").ToArray();
         var world = new Core.World(0, start.TerritoryId, GatheringJob.Botanist, 100, 100, 5000, 850)
             { Position = start.Center };
-        foreach (var filter in new[] { new Filter(), new Filter { NearbyFirst = false } })
+        foreach (var filter in new[] { new Filter(), new Filter { NearbyFirst = true } })
         {
             var plan = Routes.Plan(entries, filter, world, new(), 0);
             Check(plan is [{ Node.BaseId: 24, Targets.Length: 1 }, { Node.BaseId: 28, Targets.Length: 2 }] &&

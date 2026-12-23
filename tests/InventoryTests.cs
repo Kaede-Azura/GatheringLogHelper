@@ -378,6 +378,7 @@ internal static class InventoryTests
         Check(service.Failed && inv.Prompts.Count==0, "do not confirm ordinary or split dialogs");
         TestDawntrailCollectables();
         TestSinglePointCleanup();
+        TestDeferredCleanup();
         TestMinions(6199, 59, "矿爬虫虫");
         TestMinions(6209, 195, "小小蔓德拉");
         Console.WriteLine("PASS: both gathering minions, unlock checks, exact new slots, extra copies and no retries.");
@@ -429,6 +430,118 @@ internal static class InventoryTests
             inv.Requests.SequenceEqual([(merged, 2), (added, 2)]) && before.Matches(inv.State!),
             "test splits only the gain, preserving all six original units");
         Console.WriteLine("PASS: single-point cleanup protects listed items, splits verified gains and preserves stock.");
+    }
+
+    private static void TestDeferredCleanup()
+    {
+        var site = new GatheringNode(1, 1, GatheringJob.Miner, 0, 5, 398, "区", "站", NodeKind.Regular, []);
+        var ore = new GatheringEntry(101, 51, "铜矿", 5, false, false, true, [site]);
+        var sand = ore with { ItemId = 102, Name = "河沙" };
+        var stock = new InventoryStack(0, 0, ore.ItemId, 8, 0);
+        var first = stock with { Quantity = 10 };
+        var last = stock with { Quantity = 13 };
+        var extra = new InventoryStack(0, 1, sand.ItemId, 1, 0);
+        var split = stock with { Slot = 2, Quantity = 5 };
+        var before = new InventorySnapshot(7, [stock]);
+        var one = before with { Stacks = [first, extra] };
+        var both = before with { Stacks = [last, extra] };
+        var receipts = new Dictionary<uint, int> { [ore.ItemId] = 2, [sand.ItemId] = 1 };
+        var none = new HashSet<uint>();
+        var protectOre = new HashSet<uint> { ore.ItemId };
+        var inv = new FakeInventory();
+        long now = 0;
+        var service = new DiscardService(inv, () => now);
+        void Tick(InventorySnapshot state)
+        {
+            inv.State = state;
+            now += 600;
+            service.Tick(true);
+        }
+        void Collect(bool defer = true)
+        {
+            service.StartRun([sand.ItemId], [ore, sand]);
+            service.Begin(before, one, receipts, DiscardMode.Preview, defer: defer);
+            service.Begin(one, both, new Dictionary<uint, int> { [ore.ItemId] = 3 }, DiscardMode.Preview, defer: defer);
+            Tick(both);
+        }
+
+        Collect(defer: false);
+        Check(service.Review(none).Lines.Count == 0, "ordinary and test previews cannot be executed");
+        Collect();
+        Check(service.Review(protectOre).Lines.Count == 0, "review applies new protections as well as original ones");
+        Collect();
+        var review = service.Review(none);
+        Check(review.Quantity == 5 && review.Lines.Count == 1 && review.Lines[0].Contains(ore.Name),
+            "review combines two gains in one slot and omits protected items");
+        Check(!service.BeginReviewed(review, protectOre) && !service.Busy, "protection added after review cancels cleanup");
+        foreach (var changed in new[] { both with { ContentId = 8 }, both with { Stacks = [last] } })
+        {
+            Collect();
+            review = service.Review(none);
+            inv.State = changed;
+            Check(!service.BeginReviewed(review, none) && !service.Busy, "confirmation requires the reviewed character and bags");
+        }
+        Collect();
+        review = service.Review(none);
+        inv.State = both with { Stacks = [extra] };
+        Check(!service.BeginReviewed(review, none), "missing target invalidates confirmation");
+        inv.State = both;
+        Check(service.Review(none).Quantity == 0, "an identical replacement must not inherit a missing target's gains");
+        Collect();
+        review = service.Review(none);
+        Check(service.BeginReviewed(review, none), "accept reviewed items before a later protection change");
+        now += 600;
+        service.Tick(true, currentProtection: protectOre);
+        Check(!service.Busy && service.Failed && inv.Requests.Count == 0, "recheck protection before dispatch");
+        Collect();
+        inv.State = both with { Stacks = [last] };
+        Check(service.Review(none).Quantity == 5, "unrelated bag changes before preview preserve verified gains");
+        inv.State = both with { Stacks = [extra, last with { Slot = 3 }] };
+        Check(service.Review(none).Lines.Count == 0, "reopening never follows a moved stack");
+        Collect();
+        review = service.Review(none);
+        Collect();
+        Check(!service.BeginReviewed(review, none), "an identical new run cannot inherit a confirmation");
+        review = service.Review(none);
+        service.Review(none);
+        Check(!service.BeginReviewed(review, none), "reopening replaces the previous confirmation");
+        review = service.Review(none);
+        Tick(both);
+        Check(!service.Busy && inv.Requests.Count == 0, "preview and all rejected confirmations remain read only");
+        Check(service.BeginReviewed(review, none) && service.Busy, "confirmation starts the reviewed batch");
+        Tick(both);
+        Tick(before with { Stacks = [stock, extra, split] });
+        Tick(before with { Stacks = [stock, extra, split] });
+        Tick(before with { Stacks = [stock, extra] });
+        Check(!service.Busy && !service.Failed && service.TotalDiscarded == 5 &&
+            inv.Requests.SequenceEqual([(last, 5), (split, 5)]), "split and remove only both verified gains");
+        inv.State = both;
+        Check(!service.BeginReviewed(review, none) && service.Review(none).Lines.Count == 0,
+            "a completed plan cannot be replayed even when the stack looks identical");
+
+        inv.Requests.Clear();
+        service.StartRun([], [ore, sand]);
+        var partial = before with { Stacks = [first] };
+        service.Begin(before, partial, new Dictionary<uint, int> { [ore.ItemId] = 2 }, DiscardMode.Preview, defer: true);
+        var filler = Enumerable.Range(2, 138).Select(i =>
+            new InventoryStack(i / 35, i % 35, (uint)(500 + i), 1, 0)).ToArray();
+        var almostFull = before with { Stacks = [first, .. filler] };
+        var full = before with { Stacks = [first, extra, .. filler] };
+        service.Begin(almostFull, full, new Dictionary<uint, int> { [sand.ItemId] = 1 }, DiscardMode.Preview, defer: true);
+        inv.State = full;
+        var blocked = service.Review(new HashSet<uint> { sand.ItemId });
+        Check(blocked.Quantity == 0 && blocked.Notice != null, "warn when a split has no free slot");
+        review = service.Review(none);
+        Check(review.Quantity == 3 && review.Lines[0].Contains(sand.Name) && service.BeginReviewed(review, none),
+            "full bags require a whole verified stack before splitting");
+        Tick(full);
+        Tick(almostFull);
+        Tick(almostFull);
+        Check(inv.Requests.SequenceEqual([(extra, 1), (first, 2)]), "free a slot first and split only the verified increment");
+        service.Cancel("停止清理");
+        Tick(one);
+        Check(!service.Busy && inv.Requests.Count == 2, "stopping does not dispatch another request");
+        Console.WriteLine("PASS: deferred cleanup, reviewed quantities, current protections and one-time confirmation.");
     }
 
     private static void TestMinions(uint itemId, uint logId, string name)
@@ -572,6 +685,25 @@ internal static class InventoryTests
         Tick(remaining);
         Check(inv.Uses.SequenceEqual([first]) && inv.Requests.Count == 0,
             "do not discard an extra copy if the previously confirmed unlock can no longer be read");
+
+        Begin(false, DiscardMode.Off);
+        var receipt = new Dictionary<uint, int> { [itemId] = 1 };
+        var none = new HashSet<uint>();
+        service.Begin(before, one, receipt, DiscardMode.Preview, defer: true);
+        inv.State = both;
+        service.Begin(one, both, receipt, DiscardMode.Preview, defer: true);
+        var review = service.Review(none);
+        Check(NoActions() && review.Lines.Count == 2 && service.BeginReviewed(review, none),
+            "minions from two visits need explicit confirmation");
+        Tick(both);
+        Tick(remaining);
+        Check(inv.Uses.SequenceEqual([first]) && inv.Requests.Count == 0, "wait for the learned minion before discarding");
+        inv.Minions[itemId] = true;
+        Tick(remaining);
+        Tick(remaining);
+        Tick(before);
+        Check(!service.Busy && !service.Failed && inv.Uses.SequenceEqual([first]) && inv.Requests.SequenceEqual([(second, 1)]),
+            "deferred cleanup uses one minion across visits and discards only the new duplicate");
     }
 
     private static void TestDawntrailCollectables()

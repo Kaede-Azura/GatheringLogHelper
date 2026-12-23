@@ -85,7 +85,7 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             pi.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning").HasFunction &&
             pi.GetIpcSubscriber<object>("vnavmesh.Path.Stop").HasAction);
         var navex = CheckInterfaces(status.Navex, () => new NavexIpc(pi).Registered);
-        return status.WithNavigation(native, navex, preferred) with
+        return status.WithNavigation(native, navex, preferred, inSession: session != null) with
         {
             Lifestream = CheckInterfaces(status.Lifestream, () =>
                 pi.GetIpcSubscriber<bool>("Lifestream.IsBusy").HasFunction &&
@@ -133,7 +133,8 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             if (status.Navex == DependencyState.Ready &&
                 (report.NavexIssue != null || session?.Navex?.Bound != true && !NavexBridge.Available(pi, routed)))
             {
-                status = status.WithNavigation(status.Vnavmesh, DependencyState.InterfaceUnavailable, preferred);
+                status = status.WithNavigation(status.Vnavmesh, DependencyState.InterfaceUnavailable, preferred,
+                    inSession: session != null);
             }
             if (!pi.GetIpcSubscriber<bool>(PluginName + ".IsAutoGatherEnabled").HasFunction ||
                 !pi.GetIpcSubscriber<bool, object>(PluginName + ".SetAutoGatherEnabled").HasAction)

@@ -18,9 +18,12 @@ internal static class FirstRunGuideTests
 
         var config = new Configuration();
         var legacy = JsonConvert.DeserializeObject<Preferences>(
-            """{"RegularFirst":true,"MinerGearset":7,"CordialThreshold":550,"Protected":[17],"SafeDiscardAuthorized":true}""")!;
+            """{"RegularFirst":true,"ContinueNext":false,"AutoMini":false,"MinerGearset":7,"CordialThreshold":550,"Protected":[17],"SafeDiscardAuthorized":true}""")!;
         config.Profiles[12] = legacy;
         var other = config.For(13);
+        Check(other is { Goal: GoalMode.BothNext, ContinueNext: true, NearbyFirst: false, AutoMini: true } &&
+            new FirstRunGuide(other, 13).Draft is { Goal: GoalMode.BothNext, ContinueNext: true, NearbyFirst: false, AutoMini: true },
+            "new characters and guide drafts target both next achievements, continue tiers, prioritize timed nodes and minimize");
         Check(legacy.HiddenRetryLimit == 10 && other.HiddenRetryLimit == 10 &&
             JsonConvert.DeserializeObject<Preferences>("""{"HiddenRetryLimit":5}""")!.HiddenRetryLimit == 10 &&
             JsonConvert.DeserializeObject<Preferences>("""{"HiddenRetryLimit":999}""")!.HiddenRetryLimit == 50,
@@ -39,9 +42,10 @@ internal static class FirstRunGuideTests
         manual.CordialPercent = 60;
         Check(!manual.ConvertCordial(900) && manual.CordialPercent == 60, "explicit slider replaces pending GP");
 
-        Check(legacy.NearbyFirst && other.NearbyFirst && !pending.Contains("RegularFirst") &&
+        Check(legacy.NearbyFirst && !pending.Contains("RegularFirst") &&
             !JsonConvert.DeserializeObject<Preferences>("""{"RegularFirst":false}""")!.NearbyFirst &&
-            JsonConvert.DeserializeObject<Preferences>(pending)!.NearbyFirst, "migrate former regular priority once");
+            JsonConvert.DeserializeObject<Preferences>(pending) is { NearbyFirst: true, ContinueNext: false, AutoMini: false },
+            "migrate former regular priority once and retain explicit opt-outs");
         Check(JsonConvert.DeserializeObject<Preferences>("""{"MiniOpacity":0}""")!.MiniOpacity == 50 &&
             JsonConvert.DeserializeObject<Preferences>("""{"MiniOpacity":101}""")!.MiniOpacity == 100 &&
             other.MiniOpacity == 100, "clamp opacity on load without changing the default");
@@ -82,9 +86,10 @@ internal static class FirstRunGuideTests
         Check(legacy.Navigation == NavigationProvider.None && draft.Navigation == NavigationProvider.None &&
             other.Navigation == NavigationProvider.None &&
             JsonConvert.DeserializeObject<Preferences>("""{"Navigation":99}""")!.Navigation == NavigationProvider.None,
-            "new, legacy and unrecognized navigation preferences require a choice");
+            "new, legacy and unrecognized navigation preferences use automatic selection");
         draft.Navigation = NavigationProvider.Navex;
-        Check(draft.Goal == GoalMode.Filtered && draft.NearbyFirst && draft.MinerGearset == 7 && draft.CordialPercent == 55 &&
+        Check(draft.Goal == GoalMode.Filtered && draft.NearbyFirst && !draft.ContinueNext && !draft.AutoMini &&
+            draft.MinerGearset == 7 && draft.CordialPercent == 55 &&
             draft.DiscardForRun() == DiscardMode.Preview && draft.Protected.SetEquals([17u]) &&
             guide.Cleanup == DiscardMode.Safe, "display existing grant separately from editable options");
         draft.MinerGearset = 2;

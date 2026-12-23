@@ -36,16 +36,21 @@ internal sealed record StartupStatus(string? GbrIssue, DependencyState Navigatio
     public NavigationProvider Provider => NavigationLoaded ? Selection : NavigationProvider.None;
 
     internal StartupStatus WithNavigation(DependencyState vnavmesh, DependencyState navex,
-        NavigationProvider preferred = NavigationProvider.None)
+        NavigationProvider preferred = NavigationProvider.None, bool inSession = false)
     {
-        // Even a single ready provider requires an explicit choice. With neither available
-        // surface an installed provider's problem before suggesting an installation.
+        // A running session owns one provider. Only idle checks may choose a replacement.
+        if (!inSession)
+        {
+            if (vnavmesh == DependencyState.Ready && (navex != DependencyState.Ready || preferred == NavigationProvider.Vnavmesh))
+                preferred = NavigationProvider.Vnavmesh;
+            else if (navex == DependencyState.Ready)
+                preferred = NavigationProvider.Navex;
+        }
+
         var (selection, state) = preferred switch
         {
             NavigationProvider.Navex => (preferred, navex),
             NavigationProvider.Vnavmesh => (preferred, vnavmesh),
-            _ when vnavmesh == DependencyState.Ready || navex == DependencyState.Ready =>
-                (NavigationProvider.None, DependencyState.Unknown),
             _ when vnavmesh == navex => (NavigationProvider.None, vnavmesh),
             _ when navex is DependencyState.InterfaceUnavailable or DependencyState.Duplicate ||
                    vnavmesh is DependencyState.Missing or DependencyState.Unknown => (NavigationProvider.Navex, navex),
@@ -74,7 +79,6 @@ internal sealed record StartupStatus(string? GbrIssue, DependencyState Navigatio
         DependencyState.Disabled => $"{NavigationName} 未启用",
         DependencyState.Duplicate => $"同时启用了多个 {NavigationName}，请只启用一个",
         DependencyState.InterfaceUnavailable => $"{NavigationName} 暂不可用",
-        DependencyState.Unknown when Selection == NavigationProvider.None && NavigationAvailable => "请选择导航插件",
         DependencyState.Unknown => $"正在检查 {NavigationName}",
         _ => Describe(Navigation)
     };

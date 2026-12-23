@@ -24,7 +24,7 @@ internal sealed partial class MainWindow(RunController run, Action save,
         run.Plans.Count+run.Upcoming.Count==0 ? "没有可去的采集点，请检查筛选条件、等级、鉴别力或解锁状态" : null);
     private void RequestStart(Route? test = null, bool discardTestYield = false)
     {
-        if (permissionProfile is not { } p || guideRequested || run.Active || StartRequested != null ||
+        if (permissionProfile is not { } p || guideRequested || run.Active || cleanupStep != CleanupStep.Closed || StartRequested != null ||
             EquipRequested != null || StopRequested || run.Character == 0) return;
         if (guide != null ? test == null || !guide.CanTest(p, run.Character) : !p.GuideCompleted) return;
         if (test == null ? discardTestYield || StartBlock != null : run.TestIssue(test) != null) return;
@@ -42,6 +42,11 @@ internal sealed partial class MainWindow(RunController run, Action save,
     // must invalidate the click even if the dependency check succeeds.
     public void StartPending(Preferences profile, ulong cid)
     {
+        if (cleanupStep != CleanupStep.Closed || run.CleaningPreview)
+        {
+            ProcessCleanup(profile, cid);
+            return;
+        }
         if (StartRequested is not { } request) return;
         StartRequested = null;
         if (cid != request.Character || cid != run.Character || !ReferenceEquals(profile, request.Profile) ||
@@ -83,6 +88,7 @@ internal sealed partial class MainWindow(RunController run, Action save,
     {
         StopRequested = PauseRequested = ResumeRequested = false;
         StartRequested = null;
+        ResetCleanup();
         EquipRequested = null;
         if (!keepGuide) ResetGuide();
         ResetPermissions();
@@ -98,6 +104,7 @@ internal sealed partial class MainWindow(RunController run, Action save,
     public void Minimize()
     {
         if ((guide != null && !run.OneNode) || guideRequested) { Open(); return; }
+        ResetCleanup();
         if(!run.Active)ResetPermissions();
         Visible=true;
         mini=true;

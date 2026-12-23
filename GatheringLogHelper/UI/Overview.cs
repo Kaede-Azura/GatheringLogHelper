@@ -10,6 +10,7 @@ namespace GatheringLogHelper.UI;
 internal sealed partial class MainWindow
 {
     private readonly HashSet<(uint Base, int Group)> expanded = [];
+    private long refreshSpinUntil;
     private bool showDoneRoutes, showSkipped, showTransfers, resetRouteScroll;
     private IReadOnlyList<GatheringEntry>? counted;
     private IReadOnlyList<GatheringAchievement>? countedAchievements;
@@ -108,7 +109,13 @@ internal sealed partial class MainWindow
         ImGui.SetCursorScreenPos(edge+V(-28,6));
         var refreshTip=!run.Active?"重新检查前置插件、笔记和路线":
             run.Current==null?"刷新笔记并重新规划路线":"刷新笔记，采完本站后按新路线继续";
-        if(IconButton("##replan",FA.SyncAlt,refreshTip))run.Refresh();
+        const int spinMs = 500;
+        float left = Math.Max(0, refreshSpinUntil - Environment.TickCount64) / (float)spinMs;
+        if (IconButton("##replan", FA.SyncAlt, refreshTip, rotation: -MathF.Tau * left * left))
+        {
+            refreshSpinUntil = Environment.TickCount64 + spinMs;
+            run.Refresh();
+        }
         ImGui.SetCursorScreenPos(routes);
         bool shown=ImGui.BeginChild("##stations",new Vector2(0,Math.Max(44*U,ImGui.GetContentRegionAvail().Y)),false,ImGuiWindowFlags.None);
         try

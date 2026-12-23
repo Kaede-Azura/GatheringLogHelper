@@ -100,7 +100,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     public int Discarded => discard.TotalDiscarded;
     public int ProtectedCount => discard.TotalProtected;
     public IReadOnlyList<RunEvent> CleanupHistory => discard.Log;
-    public IReadOnlyList<string> Preview => discard.Preview;
+    public bool CleaningPreview => !Active && discard.Busy;
     public List<RunEvent> History { get; } = new(RunHistory.Capacity);
     public long HistoryRevision { get; private set; }
     public long CleanupRevision => discard.LogRevision;
@@ -113,7 +113,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     private bool resumeRequested;
     private uint TestBaseId => TestRoute?.Node.BaseId ?? 0;
     private DiscardMode cleanup;
-    private DiscardMode requestedTestMode;
+    private DiscardMode requestedMode;
     private bool boost, refresh;
     private readonly CordialService cordials = new(data, inventory);
     private CordialMode cordialMode;
@@ -183,7 +183,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     public void Start(Preferences profile, DiscardMode mode, Route? test = null,
         Preferences? guideDraft = null)
     {
-        if (Active) return;
+        if (Active || discard.Busy) return;
         bool oneNode = test != null;
         // A refused or interrupted start must not leave the previous success visible.
         TestSucceeded = oneNode ? false : null;
@@ -239,7 +239,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         hiddenLimit = Math.Clamp(profile.HiddenRetryLimit, Preferences.MinHiddenRetries, Preferences.MaxHiddenRetries);
         TestRoute = test;
         TestCandidate = null;
-        requestedTestMode = mode;
+        requestedMode = mode;
         cleanup = mode;
         Note("已开始采集 · " + (cleanup switch
         {
@@ -337,6 +337,24 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     {
         nextProbe = 0;
         Invalidate();
+    }
+
+    public CleanupReview ReviewCleanup(Preferences profile) => discard.Review(profile.Protected);
+
+    private bool CanCleanPreview => !Active && Equipping == null && Ready && player.ContentId == Character &&
+        !Loading && !Invalid && !window.Visible && !window.Gathering && !gbr.IsRunning;
+
+    public string? StartCleanup(CleanupReview review, Preferences profile)
+    {
+        if (!CanCleanPreview || window.Dialog || window.Busy)
+            return "当前无法清理背包，请稍后重新预览。";
+        if (inventory.ManualDiscardBlock() is { } block) return $"{block}，请稍后重新预览。";
+        return discard.BeginReviewed(review, profile.Protected) ? null : "背包或保护名单已变化，请重新预览。";
+    }
+
+    public void CancelCleanup()
+    {
+        if (CleaningPreview) discard.Cancel("已停止清理，请核对背包。", EventKind.Normal);
     }
 
     public string? TransferIssue(uint baseId)
@@ -517,7 +535,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     // An explicit button and a route both use this same, once-only, framework-thread request.
     public void Equip(GearsetInfo gear, uint routeId = 0)
     {
-        if (Equipping != null || Active != (routeId != 0)) return;
+        if (Equipping != null || CleaningPreview || Active != (routeId != 0)) return;
         if (!Active) ClearTestResult();
         GearsetNotice = null;
         if (!Ready || Character != player.ContentId || Invalid || Loading || window.Gathering ||
@@ -638,7 +656,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         long now = Now;
         if (!Ready || Character != 0 && Character != player.ContentId)
         {
-            if (Active) Stop("角色已切换或下线，已停止。重新登录后请刷新笔记再开始。");
+            if (Active || CleaningPreview) Stop("角色已切换或下线，已停止。重新登录后请刷新笔记再开始。");
             ClearTestResult();
             if (Character == 0 && StartedAt == null) return;
             Character = 0;
@@ -660,6 +678,16 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             Reports.Clear();
             discard.StartRun([]);
             status = null;
+            return;
+        }
+        if (CleaningPreview)
+        {
+            if (!mainVisible || profile == null || !CanCleanPreview) CancelCleanup();
+            else if (now >= due)
+            {
+                due = now + 100;
+                discard.Tick(true, window.Dialog, currentProtection: profile.Protected);
+            }
             return;
         }
         bool loading = Loading;
@@ -701,6 +729,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
                     if (live.Lifestream != Startup.Lifestream) lastScan = 0;
                     Startup = live;
                     var bags = inventory.Capture();
+                    if (bags != null) discard.ObserveBags(bags);
                     RepairInfo = bags == null ? null : equipment.Read(bags);
                     CordialStock = CordialService.InStock(bags);
                     nextProbe = now + 2500;
@@ -826,6 +855,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         string? detail = null;
         var block = dialog ? "等待确认" : window.Busy ? "角色动作未结束" : inventory.ManualDiscardBlock(out detail);
         var current = block == null ? inventory.Capture() : null;
+        if (current != null) discard.ObserveBags(current);
         if (!bagWait.Ready(now, dialog, current))
         {
             if (bagWait.TimedOut(now))
@@ -951,6 +981,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             return;
         }
         if (inventory.Capture() is not { FreeSlots: > 0 } bags) { Stop("背包已满或暂时无法读取，采集已停止。请核对背包后重新开始。"); return; }
+        discard.ObserveBags(bags);
         CordialStock = CordialService.InStock(bags);
         var choice = gearChoices.For(r.Node.Job);
         if (Gearsets.Issue(r.Node.Job, choice) is { } problem)
@@ -1088,6 +1119,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         uint point = lastPoint;
         gbr.Park(point);
         var bags = inventory.Capture() ?? throw new PluginMessageException("无法读取采集前的背包内容，已停止。请核对背包后重试。");
+        discard.ObserveBags(bags);
         if (checkAfterJobChange && CheckGearAtPoint(bags)) return;
         Node = new Visit(r, point, bags, r.RegisteredTest ? 1 : selection!.Quota(r.Node.Job))
             { StableSince = now, ObjectId = objectId };
@@ -1464,11 +1496,13 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         if (gbr.IsRunning) { Stop("GBR 自动采集仍在运行，已停止并保留本站物品。请检查 GBR 后重试。"); return; }
         if (verified && v.Receipts.Count > 0)
         {
-            discard.Begin(v.Start, snapshot, v.Receipts, v.CleanupMode(cleanup, PauseRequested));
+            discard.Begin(v.Start, snapshot, v.Receipts, v.CleanupMode(cleanup, PauseRequested),
+                defer: !OneNode && requestedMode == DiscardMode.Preview && !unconfirmed && !PauseRequested);
             if (discard.Failed) { StopAfterCleanupFailure(); return; }
         }
         else if (!verified)
         {
+            discard.ObserveBags(snapshot);
             discard.Cancel("无法确认本站背包变化，已保留本站物品。");
             if (OneNode)
             {
@@ -1532,7 +1566,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             bool interrupted = discard.Failed || discard.SkippedBeforeSubmit;
             var actual = v.CleanupMode(cleanup, PauseRequested);
             bool verified = v.Closing?.UnconfirmedSkill != true && v.AllVerified(notebook.IsGathered);
-            bool passed = TestPassed(requestedTestMode, actual, gained, Discarded, ProtectedCount, verified, interrupted);
+            bool passed = TestPassed(requestedMode, actual, gained, Discarded, ProtectedCount, verified, interrupted);
             string outcome = interrupted ? $"已舍弃 {Discarded} 件 · {discard.Status}" :
                 Discarded == 0 && actual == DiscardMode.Preview ? "清理仅预览，未舍弃" :
                 $"已舍弃 {Discarded} 件" + (ProtectedCount > 0 ? $"，保留 {ProtectedCount} 件，原因见「记录」" : "");

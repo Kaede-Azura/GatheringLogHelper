@@ -45,14 +45,14 @@ internal sealed class Preferences
         if (temporaryMode == DiscardMode.Full) temporaryMode = DiscardMode.Preview;
     }
 
-    public bool NearbyFirst = true;
+    public bool NearbyFirst;
     public NavigationProvider Navigation;
     [Newtonsoft.Json.JsonProperty("RegularFirst")]
     private bool LegacyRegularFirst { set => NearbyFirst = value; }
-    public bool ContinueNext;
+    public bool ContinueNext = true;
     public int JobColors;
     public bool OneLine; // Keep the persisted key for the compact mini window.
-    public bool AutoMini;
+    public bool AutoMini = true;
     public const int MinMiniOpacity = 50;
     private int miniOpacity = 100;
     public int MiniOpacity
