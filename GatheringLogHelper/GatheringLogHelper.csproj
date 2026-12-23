@@ -1,6 +1,6 @@
 <Project Sdk="Dalamud.CN.NET.Sdk">
   <PropertyGroup>
-    <Version>0.2.0.29</Version>
+    <Version>0.2.0.30</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
