@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="bridge/**/*.cs" />
+    <ProjectReference Include="..\GatheringLogHelper.csproj"/>
+    <Reference Update="@(ApiLibrary)" Private="true"/>
+    <Reference Include="Mono.Cecil" HintPath="$(DalamudLibPath)\Mono.Cecil.dll" Private="true"/>
+  </ItemGroup>
+</Project>

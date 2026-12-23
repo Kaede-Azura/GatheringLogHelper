@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Version>0.2.0.29</Version>
+    <IsPackable>false</IsPackable>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;dist/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Update="GatheringLogHelper.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="images/icon.png" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="images/title-64.png" LogicalName="GLH.TitleIcon" />
+    <InternalsVisibleTo Include="GatheringLogHelper.Tests" />
+  </ItemGroup>
+</Project>

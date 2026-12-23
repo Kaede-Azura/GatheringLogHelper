@@ -1,0 +1,103 @@
+name: GLH CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: glh-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build, test and package
+    runs-on: windows-2025
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      artifact: ${{ steps.packages.outputs.artifact-id }}
+      latest: ${{ steps.build.outputs.latest }}
+      source: ${{ steps.build.outputs.Source }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install pinned Dalamud CN libraries
+        run: ./.github/scripts/Install-Dalamud.ps1 -Launcher "$env:RUNNER_TEMP/GLH"
+
+      - name: Build from source snapshot and run offline tests
+        id: build
+        run: |
+          ./Build.ps1 -ReleasePackage -Launcher "$env:RUNNER_TEMP/GLH"
+          $version = (Get-Content ./GatheringLogHelper.json -Raw | ConvertFrom-Json).AssemblyVersion
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "### Gathering Log Helper $version" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($name in 'latest.zip','Source.zip') {
+            $hash = (Get-FileHash -LiteralPath "dist/publish/$version/$name" -Algorithm SHA256).Hash
+            "$([IO.Path]::GetFileNameWithoutExtension($name))=$hash" >> $env:GITHUB_OUTPUT
+            "- $name SHA-256 ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Save release packages
+        id: packages
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GLH-v${{ steps.build.outputs.version }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            dist/publish/${{ steps.build.outputs.version }}/latest.zip
+            dist/publish/${{ steps.build.outputs.version }}/Source.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  release:
+    name: Publish to DalamudPlugins
+    needs: build
+    if: >-
+      github.repository == 'Kaede-Azura/GatheringLogHelper' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: glh-release-${{ needs.build.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release.py
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: packages
+
+      - name: Verify and publish both ZIPs
+        env:
+          GH_TOKEN: ${{ secrets.GLH_RELEASE_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          LATEST_SHA256: ${{ needs.build.outputs.latest }}
+          SOURCE_SHA256: ${{ needs.build.outputs.source }}
+        run: python3 .github/scripts/release.py

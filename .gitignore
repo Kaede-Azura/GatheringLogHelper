@@ -15,10 +15,8 @@ dist/
 *.pfx
 *.pem
 
-/.github/
 /AGENTS.md
 /publishing/
-/global.json
 *.ps1
 *.psm1
 *.csproj
@@ -26,3 +24,18 @@ dist/
 *.targets
 *.sln
 *.slnx
+
+# Only the files used by this project's build and checks belong in Git.
+!/Build.ps1
+!/Directory.Build.props
+!/GatheringLogHelper.csproj
+!/tests/GatheringLogHelper.Tests.csproj
+!/tests/bridge/Check-GbrMetadata.ps1
+/.github/*
+!/.github/scripts/
+!/.github/workflows/
+/.github/scripts/*
+/.github/workflows/*
+!/.github/scripts/Install-Dalamud.ps1
+!/.github/scripts/release.py
+!/.github/workflows/ci.yml
