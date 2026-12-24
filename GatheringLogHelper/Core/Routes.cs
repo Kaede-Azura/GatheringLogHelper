@@ -176,9 +176,9 @@ internal sealed class Visits
         return default;
     }
 
-    public void Stuck(Route route, long now, int limit)
+    public void Stuck(Route route, long now, int limit, string reason = "导航脱困失败")
     {
-        Record(route, now, 0, 0, "导航脱困失败", limit);
+        Record(route, now, 0, 0, reason, limit);
         uint id = route.Node.BaseId;
         if (blocked[id] != long.MaxValue)
             blocked[id] = route.Trip is { } trip ? Math.Max(now + 4000, trip.ClosesAt) : now + 180_000;

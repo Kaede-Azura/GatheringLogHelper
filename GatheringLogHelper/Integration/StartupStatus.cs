@@ -1,4 +1,5 @@
 using Dalamud.Plugin;
+using GatheringLogHelper.Core;
 
 namespace GatheringLogHelper.Integration;
 
@@ -106,9 +107,8 @@ internal sealed record StartupStatus(string? GbrIssue, DependencyState Navigatio
         _ => "正在检查"
     };
 
-    // GBR 7.5.0.3 uses Idyllshire's aethernet to enter the Dravanian Hinterlands.
-    private const uint Hinterlands = 399;
-    public uint? BlockedDestination(uint here) => !LifestreamReady && here != Hinterlands ? Hinterlands : null;
+    public uint? BlockedDestination(uint here) => !LifestreamReady && here != IdyllshireTransferWatch.Hinterlands
+        ? IdyllshireTransferWatch.Hinterlands : null;
     public string TransferHint => Lifestream switch
     {
         DependencyState.Missing => "请安装 Lifestream 或手动进入龙堡内陆低地",

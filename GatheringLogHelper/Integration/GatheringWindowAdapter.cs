@@ -48,6 +48,17 @@ internal sealed unsafe class GatheringWindowAdapter(IGameGui gui, ICondition con
     public bool Busy => conditions[ConditionFlag.ExecutingGatheringAction] ||
         ActionManager.Instance() == null || ActionManager.Instance()->AnimationLock > 0;
 
+    // The screen can still be fading after BetweenAreas clears. Leave the
+    // aethernet menu and its destination selection entirely to Lifestream.
+    public bool ScreenLoading => Shown("NowLoading") || Shown("FadeMiddle") || Shown("FadeBack");
+    public bool TransferMenu => Shown("SelectString") || Shown("TelepotTown");
+
+    private bool Shown(string name)
+    {
+        var ptr = gui.GetAddonByName<AtkUnitBase>(name);
+        return ptr != null && ptr->IsVisible;
+    }
+
     // GBR's debug GatherChance reuses a four-slot word for all eight slots. Read the
     // matching byte of each half, in the reader's original (big-endian) slot order.
     internal static int Chance(uint first, uint second, int index)

@@ -166,6 +166,16 @@ internal static class NavigationWatchTests
         var auto = new Auto();
         var control = new GatherBuddyBridge.NavigationControl(auto);
         var assist = auto._advancedUnstuck;
+        Check(control.MovementPending, "an active path blocks a transfer retry");
+        auto.IsPathing = false;
+        Check(!control.MovementPending, "stationary handoff without a path");
+        auto.IsPathGenerating = true;
+        Check(control.MovementPending, "a pending path blocks a transfer retry");
+        auto.IsPathGenerating = false;
+        assist.Force();
+        Check(control.MovementPending, "GBR steering blocks a transfer retry");
+        assist.Stop();
+        auto.IsPathing = true;
         auto.Enabled = false;
         Check(!control.PathActive(origin), "GBR disabled");
         auto.Enabled = true;

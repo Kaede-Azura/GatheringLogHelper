@@ -32,6 +32,7 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
     private const string NavRebornConflict = "GBR 会优先使用 NavReborn。请先停用 NavReborn，再重新检查。";
     private Session? session;
     private ICallGateSubscriber<bool>? nativeMoving, nativePlanning;
+    private ICallGateSubscriber<bool>? lifestreamBusy;
     private ICallGateSubscriber<ulong>? navexPlan;
     private ICallGateSubscriber<object>? navRebornStop;
 
@@ -70,6 +71,17 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
     // Registration and metadata only. Do not call into GBR during an active run.
     public StartupStatus InspectDependencies() => InspectBridge(Current.Provider, out _, out _);
 
+    private ICallGateSubscriber<bool> LifestreamBusy =>
+        lifestreamBusy ??= pi.GetIpcSubscriber<bool>("Lifestream.IsBusy");
+
+    // A provider can unload between the registration check and the call.
+    // Never interpret an unreadable queue as permission to dispatch again.
+    internal bool? ReadLifestreamBusy()
+    {
+        try { return LifestreamBusy.HasFunction ? LifestreamBusy.InvokeFunc() : null; }
+        catch (Exception) { return null; }
+    }
+
     private StartupStatus InspectRegistration(NavigationProvider preferred, out IExposedPlugin? installed)
     {
         StartupStatus status;
@@ -88,7 +100,7 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         return status.WithNavigation(native, navex, preferred, inSession: session != null) with
         {
             Lifestream = CheckInterfaces(status.Lifestream, () =>
-                pi.GetIpcSubscriber<bool>("Lifestream.IsBusy").HasFunction &&
+                LifestreamBusy.HasFunction &&
                 pi.GetIpcSubscriber<string, bool>("Lifestream.AethernetTeleport").HasFunction)
         };
     }
@@ -306,6 +318,9 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         private readonly object unstuck = Field(auto, "_advancedUnstuck");
         private Vector3? steering;
         private long releaseAt;
+
+        internal bool MovementPending => steering != null || (bool)Read(auto, "IsPathGenerating") ||
+            (bool)Read(unstuck, "IsRunning") || (bool)Read(auto, "IsPathing");
 
         internal bool PathActive(Vector3 position)
         {

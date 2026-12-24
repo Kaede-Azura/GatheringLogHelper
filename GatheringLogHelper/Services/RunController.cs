@@ -125,6 +125,8 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     private ArrivalWatch arrival = new();
     private NavigationWatch navigationWatch = new();
     private long nextMovementSample;
+    private IdyllshireTransferWatch? transferWatch;
+    private long nextTransferSample;
     private readonly HashSet<uint> reportedLate = [];
     private bool reportedTransfer;
     private long lastAreaCheck;
@@ -312,6 +314,8 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     private void Change(Phase next, int delay = 0)
     {
         State = next;
+        transferWatch = null;
+        nextTransferSample = 0;
         skipRequest = null;
         gatheringStarted = false;
         Waiting = false;
@@ -707,6 +711,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             {
                 travelCordial.ResetTravel();
                 navigationWatch.Observe(now, 0, default, false, false);
+                transferWatch?.Interrupt();
             }
             if (Equipping != null) GearsetFailure("换装期间切换了区域", "到达后可重试。");
             Distance = null;
@@ -1090,6 +1095,10 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         if (now - since > 180000)
         {
             if (window.Gathering || window.Visible) { Stop("采集窗口已打开，但没能开始采集，已停止。请关闭窗口后重试。"); return; }
+            // Parking GBR cannot cancel Lifestream. A new station could race a late transfer.
+            if (IdyllshireTransferWatch.Applies(client.TerritoryType, r.Node.TerritoryId) &&
+                (window.TransferMenu || gbr.ReadLifestreamBusy() != false))
+            { Stop("田园郡中转超时 请检查 Lifestream 和水晶菜单。"); return; }
             if (OneNode) { Stop("长时间未能到达采集点，单点测试已停止。请检查移动路线后重试。"); return; }
             gbr.CancelNavigation();
             Visits.Record(r, now, 0, 0, "长时间未能到达", limit);
@@ -1099,11 +1108,13 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             return;
         }
         bool gathering = window.Gathering, visible = window.Visible, busy = window.Busy;
-        if (CheckMovement(r, now, gathering || visible || busy || PauseRequested)) return;
+        bool blocked = gathering || visible || busy || PauseRequested;
+        if (CheckIdyllshireTransfer(r, now, blocked) || CheckMovement(r, now, blocked)) return;
         CheckTravelCordial(r, now, gathering || visible, busy);
         if (!gathering || !visible || busy || !gbr.CanPark)
         {
-            Status = $"正在前往采集点 · {r.Anchor.Name}";
+            Status = transferWatch is { Watching: true } ? "田园郡中转 · 等待进入龙堡内陆低地" :
+                $"正在前往采集点 · {r.Anchor.Name}";
             return;
         }
         if (client.TerritoryType != r.Node.TerritoryId || player.ClassJob.RowId != (uint)r.Node.Job ||
@@ -1146,6 +1157,90 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         lastAction = now;
     }
 
+    private bool CheckIdyllshireTransfer(Route route, long now, bool blocked)
+    {
+        uint here = client.TerritoryType;
+        if (!IdyllshireTransferWatch.Applies(here, route.Node.TerritoryId))
+        {
+            if (here == IdyllshireTransferWatch.Hinterlands && transferWatch is { Failures: > 0 })
+                Note("田园郡中转完成，已进入龙堡内陆低地。");
+            transferWatch = null;
+            return false;
+        }
+        if (blocked || gatheringStarted || !Startup.LifestreamReady)
+        {
+            transferWatch?.Interrupt();
+            return false;
+        }
+        if (now < nextTransferSample) return false;
+        nextTransferSample = now + 500;
+        bool menu = window.TransferMenu;
+        if (objects.LocalPlayer is not { IsCasting: false } local || window.ScreenLoading ||
+            !menu && (!local.IsTargetable || condition.AsReadOnlySet() is not { Count: > 0 } flags ||
+                !flags.All(TravelCordial.Allowed)) ||
+            travelCordial.AwaitingDebit(now, inventory.Capture))
+        {
+            transferWatch?.Interrupt();
+            return false;
+        }
+
+        // Match GBR's nearest targetable aetheryte and its 3D interaction radius.
+        var position = local.Position;
+        float distance = float.PositiveInfinity;
+        foreach (var obj in objects)
+        {
+            if (obj.ObjectKind != ObjectKind.Aetheryte || !obj.IsTargetable) continue;
+            float d = System.Numerics.Vector3.Distance(position, obj.Position);
+            if (d < distance) distance = d;
+        }
+        if (distance > IdyllshireTransferWatch.Radius)
+        {
+            transferWatch?.Interrupt();
+            return false;
+        }
+        transferWatch ??= new();
+        var transfer = new TransferStatus(!gbr.CanPark, gbr.ReadLifestreamBusy(), gbr.Recovery?.MovementPending, menu);
+        var step = transferWatch.Observe(now, position, distance, transfer);
+        if (step == TransferStep.None) return false;
+
+        string life = transfer.LifestreamBusy switch { true => "忙碌", false => "空闲", null => "状态未知" };
+        string detail = $"田园郡 → 龙堡内陆低地 · {route.Node.Place} #{route.Node.BaseId} · {Startup.NavigationSummary}" +
+            $" · 距水晶 {distance:0.0} 米 · GBR 队列{(transfer.GbrBusy ? "忙碌" : "空闲")}（{gbr.Status}） · Lifestream {life}";
+        if (step == TransferStep.Pending)
+        {
+            string pending = $"田园郡中转 · {transfer.BlockReason}";
+            log.Warning($"{pending} {detail}");
+            Note(pending, EventKind.Issue, detail);
+            return true;
+        }
+        if (step == TransferStep.Skip)
+        {
+            string reason = $"田园郡中转连续 {transferWatch.Failures} 次未进入龙堡内陆低地";
+            log.Warning($"{reason} {detail}");
+            SkipStuckRoute(route, now, reason, detail);
+            return true;
+        }
+
+        // Navigate parks and verifies our existing GBR list before re-enabling it.
+        // Keep the original dispatch deadline, timed window and retry budget.
+        string message = $"田园郡中转等待已满 {IdyllshireTransferWatch.Delay / 1000} 秒，重新派发 · 第 {transferWatch.Failures} 次重试";
+        log.Warning($"{message} {detail}");
+        gbr.Navigate(route.Anchor.ItemId, 1, route.Node.BaseId);
+        Note(message, EventKind.Issue, detail);
+        return true;
+    }
+
+    private void SkipStuckRoute(Route route, long now, string message, string? detail = null, string? summary = null)
+    {
+        gbr.CancelNavigation();
+        Visits.Stuck(route, now, limit, summary ?? message);
+        message += $" · {route.Node.Place}";
+        if (OneNode) { Stop($"单点测试结束 · {message}", detail: detail); return; }
+        Note($"已跳过 · {message}", EventKind.Issue, detail);
+        Current = null;
+        Change(Phase.Planning, 750);
+    }
+
     private bool CheckMovement(Route route, long now, bool blocked)
     {
         if (gbr.Recovery is not { } recovery) return false;
@@ -1167,13 +1262,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         if (step == RecoveryStep.None) return false;
         if (step == RecoveryStep.Skip)
         {
-            gbr.CancelNavigation();
-            Visits.Stuck(route, now, limit);
-            var reason = $"移动受阻，尝试脱困 {NavigationWatch.MaxAttempts} 次仍未通过 · {route.Node.Place}";
-            if (OneNode) { Stop($"单点测试结束 · {reason}"); return true; }
-            Note($"已跳过 · {reason}", EventKind.Issue);
-            Current = null;
-            Change(Phase.Planning, 750);
+            SkipStuckRoute(route, now, $"移动受阻，尝试脱困 {NavigationWatch.MaxAttempts} 次仍未通过", summary: "导航脱困失败");
             return true;
         }
 
