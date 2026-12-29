@@ -118,6 +118,10 @@ internal sealed class FirstRunGuide
         to.ContinueNext = from.ContinueNext;
         to.NearbyFirst = from.NearbyFirst;
         to.Navigation = from.Navigation;
+        to.UseGbrLanding = from.UseGbrLanding;
+        to.CustomLandingDistance = from.CustomLandingDistance;
+        to.PreferRandomLanding = from.PreferRandomLanding;
+        to.ReturnHomeBeforeGathering = from.ReturnHomeBeforeGathering;
         to.MinerGearset = from.MinerGearset;
         to.BotanistGearset = from.BotanistGearset;
         to.MissLimit = from.MissLimit;

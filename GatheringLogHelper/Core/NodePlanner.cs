@@ -25,6 +25,7 @@ internal sealed class NodePlanner
     public readonly HashSet<uint> Refined = [];
     public bool Revealed, Refreshed, Revisit;
     public uint Opened;
+    public bool HasActed { get; private set; }
     public int Required { get; private set; }
     public SublimeGoal? Goal { get; init; }
     public bool RepeatSublime { get; init; } = true;
@@ -196,6 +197,7 @@ internal sealed class NodePlanner
     // Called only after an operation was dispatched. Receipt timeout must never replay an operation.
     public void Sent(Decision d)
     {
+        HasActed = true;
         switch (d.Step)
         {
             case Step.Reveal: Revealed = true; break;

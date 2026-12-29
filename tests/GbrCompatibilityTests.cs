@@ -1,6 +1,6 @@
 using System.Reflection;
 using System.Runtime.Loader;
-using Dalamud.Plugin.Services;
+using Dalamud.Game.ClientState.Objects.Types;
 using GatheringLogHelper.Integration;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
@@ -19,8 +19,8 @@ internal static class GbrCompatibilityTests
     {
         protected override Assembly? Load(AssemblyName name)
         {
-            // Keep ITargetManager and IGameObject identical to the host types checked by GLH.
-            if (name.Name == "Dalamud") return typeof(ITargetManager).Assembly;
+            // MarkVisited must take the host's exact IGameObject type.
+            if (name.Name == "Dalamud") return typeof(IGameObject).Assembly;
             var local = Path.Combine(directory, name.Name + ".dll");
             if (File.Exists(local)) return LoadFromAssemblyPath(local);
             var shared = Path.Combine(api, name.Name + ".dll");
@@ -57,7 +57,8 @@ internal static class GbrCompatibilityTests
                 .Single(x => x.Name == "GetTotalCount" && x.Parameters.Count == 1);
 
         void Inspect(string test, string? member = null, Action<ModuleDefinition>? change = null,
-            string? missingRecovery = null, string? missingNavex = null)
+            string? missingRecovery = null, string? missingNavex = null, string? missingLanding = null,
+            bool? crystalRoute = null, bool? vnavLanding = null)
         {
             using var image = new MemoryStream();
             if (change == null) image.Write(original);
@@ -78,9 +79,9 @@ internal static class GbrCompatibilityTests
                 var report = GbrCompatibility.Check(assembly);
                 if (!reports.Add(report) || !ReferenceEquals(report, GbrCompatibility.Check(assembly)))
                     throw new InvalidOperationException($"{test}: cache must be scoped to one Assembly instance");
-                if (member == null ? report.Issue != null || report.CheckedMembers != 106
+                if (member == null ? report.Issue != null || report.CheckedMembers != 105
                                    : report.Issue?.Contains(member, StringComparison.Ordinal) != true)
-                    throw new InvalidOperationException($"{test}: expected {member ?? "106 valid members"}, " +
+                    throw new InvalidOperationException($"{test}: expected {member ?? "105 valid members"}, " +
                         $"got {report.CheckedMembers} checks, {report.Issue ?? "no issue"}");
                 if (member == null && (missingRecovery == null ? report.RecoveryIssue != null :
                     report.RecoveryIssue?.Contains(missingRecovery, StringComparison.Ordinal) != true))
@@ -88,26 +89,39 @@ internal static class GbrCompatibilityTests
                 if (member == null && (missingNavex == null ? report.NavexIssue != null :
                     report.NavexIssue?.Contains(missingNavex, StringComparison.Ordinal) != true))
                     throw new InvalidOperationException($"{test}: unexpected Navex check: {report.NavexIssue}");
+                if (member == null && (missingLanding == null ? report.LandingIssue != null :
+                    report.LandingIssue?.Contains(missingLanding, StringComparison.Ordinal) != true))
+                    throw new InvalidOperationException($"{test}: unexpected landing check: {report.LandingIssue}");
+                if (crystalRoute is bool expected &&
+                    (GatherBuddyBridge.NavigationControl.CrystalNavigationMethod(assembly.GetType(Auto, true)!) != null) != expected)
+                    throw new InvalidOperationException($"{test}: expected optional crystal routing support = {expected}");
+                if (vnavLanding is bool combined && VnavLanding.Supports(assembly.GetType(Auto, true)!) != combined)
+                    throw new InvalidOperationException($"{test}: expected vnavmesh landing support = {combined}");
             }
             finally { context.Unload(); }
         }
 
-        Inspect("installed build");
+        Inspect("installed build", crystalRoute: true, vnavLanding: installed.Assembly.Name.Version == new Version(7, 5, 8, 1501));
+        Inspect("changed navigation state disables only combined vnavmesh landing", change: m =>
+            m.GetType(Auto).Fields.Single(f => f.Name == "_navState").CustomAttributes.Clear(), vnavLanding: false);
+        Inspect("changed crystal navigation signature affects only that fallback", change: m =>
+            m.GetType(Auto).Methods.Single(x => x.Name == "Navigate").Parameters[1].ParameterType = m.TypeSystem.Int32,
+            crystalRoute: false);
         Inspect("rebuilt", change: m => m.Mvid = Guid.NewGuid());
         Inspect("new version", change: m =>
         {
             m.Assembly.Name.Version = new Version(7, 6, 0, 0);
             m.Mvid = Guid.NewGuid();
-        });
+        }, vnavLanding: false);
         Inspect("missing setter", "DoGathering", m =>
         {
             var option = m.GetType(Auto + "Config").Properties.Single(p => p.Name == "DoGathering");
             _ = option.GetMethod; // Materialize both accessors before editing Cecil's lazy property.
             option.SetMethod = null;
         });
-        Inspect("static became instance", "Targets", m =>
+        Inspect("static became instance", "Config", m =>
         {
-            var property = m.GetType("GatherBuddy.Dalamud").Properties.Single(p => p.Name == "Targets");
+            var property = m.GetType("GatherBuddy.GatherBuddy").Properties.Single(p => p.Name == "Config");
             property.HasThis = property.GetMethod.HasThis = property.SetMethod.HasThis = true;
             property.GetMethod.IsStatic = property.SetMethod.IsStatic = false;
         });
@@ -167,13 +181,14 @@ internal static class GbrCompatibilityTests
         Inspect("destination required by both extensions", change: m =>
             m.GetType(Auto).Properties.Single(x => x.Name == "CurrentDestination").Name = "Replaced",
             missingRecovery: "CurrentDestination", missingNavex: "CurrentDestination");
-        foreach (var setting in new[] { "LandingDistance", "MoveWhileMounting" })
-            Inspect($"Navex cannot override {setting}", change: m =>
+        foreach (var setting in new[] { "LandingDistance", "MoveWhileMounting", "DisableRandomLandingPositions" })
+            Inspect($"cannot override {setting}", change: m =>
             {
                 var option = m.GetType(Auto + "Config").Properties.Single(p => p.Name == setting);
                 _ = option.GetMethod;
                 option.SetMethod = null;
-            }, missingNavex: setting);
+            }, missingNavex: setting == "DisableRandomLandingPositions" ? null : setting,
+                missingLanding: setting == "MoveWhileMounting" ? null : setting);
         Inspect("Navex pathfinder lost cancellation", change: m =>
             Subscriber(m, "Nav", "PathfindCancelable").FieldType = Subscriber(m, "Nav", "Pathfind").FieldType,
             missingNavex: "PathfindCancelable");

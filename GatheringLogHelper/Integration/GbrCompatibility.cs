@@ -5,7 +5,6 @@ using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Dalamud.Game.ClientState.Objects.Types;
-using Dalamud.Plugin.Services;
 
 namespace GatheringLogHelper.Integration;
 
@@ -14,7 +13,7 @@ namespace GatheringLogHelper.Integration;
 internal static class GbrCompatibility
 {
     internal sealed record Report(int CheckedMembers, string? Issue, string? RecoveryIssue = null,
-        string? NavexIssue = null);
+        string? NavexIssue = null, string? LandingIssue = null);
 
     private static readonly ConditionalWeakTable<Assembly, Report> Reports = new();
 
@@ -37,7 +36,7 @@ internal static class GbrCompatibility
                 Verify();
                 // Each extension can be unavailable independently of the core GBR contract.
                 var coreCount = count;
-                return new(coreCount, null, Optional(VerifyRecovery), Optional(VerifyNavex));
+                return new(coreCount, null, Optional(VerifyRecovery), Optional(VerifyNavex), Optional(VerifyCustomLanding));
             }
             catch (Mismatch ex) { return new(count, ex.Message); }
             catch (AmbiguousMatchException) { return new(count, $"{inspecting} 存在歧义"); }
@@ -114,6 +113,13 @@ internal static class GbrCompatibility
             Method(unstuck, "Stop", typeof(void), false);
             Field(unstuck, "_movementController", movement);
             Field(movement, "DesiredPosition", typeof(Vector3), write: true);
+        }
+
+        private void VerifyCustomLanding()
+        {
+            var options = Gbr("AutoGather.AutoGatherConfig");
+            Property(options, "LandingDistance", typeof(float), write: true);
+            Property(options, "DisableRandomLandingPositions", typeof(bool), write: true);
         }
 
         private void VerifyNavex()
@@ -204,7 +210,6 @@ internal static class GbrCompatibility
             Property(root, "CollectableManager", collectables, shared: true);
             Field(root, "AutoGatherListsManager", manager);
             Field(root, "Interface", ui);
-            Property(Gbr("Dalamud"), "Targets", typeof(ITargetManager), shared: true);
             Property(config, "AutoGatherConfig", options);
             Property(config, "CollectableConfig", collectableConfig);
             Property(collectableConfig, "AutoTurnInCollectables", typeof(bool), write: true);

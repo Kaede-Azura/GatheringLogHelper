@@ -35,6 +35,11 @@ internal sealed record StartupStatus(string? GbrIssue, DependencyState Navigatio
     public bool NavigationAvailable => Vnavmesh == DependencyState.Ready || Navex == DependencyState.Ready;
     public bool NavigationLoaded => Selection != NavigationProvider.None && Navigation == DependencyState.Ready;
     public NavigationProvider Provider => NavigationLoaded ? Selection : NavigationProvider.None;
+    // Some installations expose vnavmesh through NavexBridge. That adapter
+    // ultimately creates Navex plans, so use our owned Navex plans directly.
+    internal bool VnavmeshOnNavex { get; init; }
+    internal NavigationProvider Engine => Provider == NavigationProvider.Vnavmesh && VnavmeshOnNavex &&
+        Navex == DependencyState.Ready ? NavigationProvider.Navex : Provider;
 
     internal StartupStatus WithNavigation(DependencyState vnavmesh, DependencyState navex,
         NavigationProvider preferred = NavigationProvider.None, bool inSession = false)
@@ -69,6 +74,7 @@ internal sealed record StartupStatus(string? GbrIssue, DependencyState Navigatio
     private string NavigationName => Selection switch
     {
         NavigationProvider.Navex => "Navex",
+        NavigationProvider.Vnavmesh when VnavmeshOnNavex => "vnavmesh（Navex 兼容桥）",
         NavigationProvider.Vnavmesh => "vnavmesh",
         _ => "vnavmesh 和 Navex"
     };
@@ -84,6 +90,7 @@ internal sealed record StartupStatus(string? GbrIssue, DependencyState Navigatio
         _ => Describe(Navigation)
     };
     public bool LifestreamReady => Lifestream == DependencyState.Ready;
+    internal bool HomeWorldAvailable { get; init; }
     public string? Reason => GbrIssue ?? (Navigation switch
     {
         DependencyState.Missing when Selection == NavigationProvider.None =>

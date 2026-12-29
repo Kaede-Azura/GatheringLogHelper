@@ -267,6 +267,7 @@ internal sealed partial class MainWindow
         if(run.SkipRequested)return (compact?"跳过本站":"正在跳过本站",FA.StepForward);
         if(run.WaitingForBags)return (compact?"等待背包":"正在等待背包操作完成",FA.BoxOpen);
         if(run.PauseRequested)return (compact?"等待暂停":"正在等待当前步骤完成后暂停",FA.Pause);
+        if(run.ReturningHome)return (compact?"返回原服":"正在返回原服",FA.Route);
         if(run.WaitingForServerTime)return (compact?"等待同步":"等待服务器时间同步",FA.Clock);
         if(run.Waiting && run.Upcoming.Count>0)return (compact?"等待开放":"等待限时点开放",FA.Clock);
         if(run.Waiting)return (compact?"等待重试":"正在等待重试",FA.Clock);

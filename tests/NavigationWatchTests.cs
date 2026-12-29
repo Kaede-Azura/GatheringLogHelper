@@ -19,7 +19,7 @@ internal static class NavigationWatchTests
         public void Stop() => IsRunning = false;
     }
 
-    private sealed class Auto
+    private class Auto
     {
         public readonly Unstuck _advancedUnstuck = new();
         public bool Enabled { get; set; } = true;
@@ -27,7 +27,22 @@ internal static class NavigationWatchTests
         public bool Waiting { get; set; }
         public bool IsPathGenerating { get; set; }
         public Vector3 CurrentDestination { get; set; } = Vector3.UnitX * 25;
-        public void StopNavigation() => IsPathing = false;
+        public int Stops { get; private set; }
+        public void StopNavigation() { Stops++; IsPathing = false; }
+    }
+
+    private sealed class RoutingAuto : Auto
+    {
+        internal int Requests;
+        internal Action<Vector3>? Accept;
+
+        private void Navigate(Vector3 destination, bool shouldFly, bool direct, uint? nodeId, bool underwaterNode)
+        {
+            if (shouldFly || !direct || nodeId != null || underwaterNode)
+                throw new InvalidOperationException("Expected a direct ground request without a gathering node.");
+            Requests++;
+            Accept?.Invoke(destination);
+        }
     }
 
     internal static void Run()
@@ -166,9 +181,57 @@ internal static class NavigationWatchTests
         var auto = new Auto();
         var control = new GatherBuddyBridge.NavigationControl(auto);
         var assist = auto._advancedUnstuck;
+        var crystal = auto.CurrentDestination;
+        var step = origin + Vector3.UnitX * 3;
+        Check(!control.Approach(origin, step, 0) && auto.Stops == 0, "leave unrelated paths alone");
+        Check(control.Approach(crystal, step, 0) && auto.Stops == 1 &&
+            assist._movementController.DesiredPosition == step, "replace stalled path to this crystal");
+        Check(!control.Approach(crystal, step, 100), "never overlap steering");
+        control.Release();
+        Check(control.Approach(crystal, step, 1000) && auto.Stops == 1, "walk without stopping an idle provider");
+        control.Release();
+        auto.IsPathGenerating = true;
+        Check(!control.Approach(crystal, step, 2000), "leave path generation alone");
+        auto.IsPathGenerating = false;
+        auto.IsPathing = true;
         Check(control.MovementPending, "an active path blocks a transfer retry");
         auto.IsPathing = false;
         Check(!control.MovementPending, "stationary handoff without a path");
+        var ground = crystal - Vector3.UnitX * 6;
+        Check(control.TryRouteToCrystal(crystal, ground) == null, "optional crystal routing is absent on older GBR");
+
+        var routing = new RoutingAuto();
+        var routeControl = new GatherBuddyBridge.NavigationControl(routing);
+        bool? Route() => routeControl.TryRouteToCrystal(crystal, ground);
+        Check(Route() == null, "do not replace even an active path to this crystal");
+        routing.IsPathing = false;
+        routing.IsPathGenerating = true;
+        Check(Route() == null, "do not interrupt planning");
+        routing.IsPathGenerating = false;
+        routing.Waiting = true;
+        Check(Route() == null, "wait for GBR");
+        routing.Waiting = false;
+        routing.Enabled = false;
+        Check(Route() == null, "do not dispatch through a disabled GBR");
+        routing.Enabled = true;
+        routing._advancedUnstuck.Force();
+        Check(Route() == null && routing.Requests == 0 && routing.Stops == 0, "never compete with recovery");
+        routing._advancedUnstuck.Stop();
+        routing.Accept = destination => routing.CurrentDestination = destination;
+        Check(Route() == false && routing.Requests == 1, "a destination alone does not confirm a route");
+        routing.CurrentDestination = crystal;
+        routing.Accept = _ => routing.IsPathGenerating = true;
+        Check(Route() == false && routing.Requests == 2, "reject a path to the crystal centre instead of the ground point");
+        routing.IsPathGenerating = false;
+        routing.Accept = destination => { routing.CurrentDestination = destination; routing.IsPathGenerating = true; };
+        Check(Route() == true && routing.CurrentDestination == ground && routing.Requests == 3,
+            "confirm a pending route to the requested ground point");
+        routing.IsPathGenerating = false;
+        routing.CurrentDestination = crystal;
+        routing.Accept = destination => { routing.CurrentDestination = destination; routing.IsPathing = true; };
+        Check(Route() == true && routing.CurrentDestination == ground && routing.Requests == 4,
+            "also accept a route that began walking immediately");
+
         auto.IsPathGenerating = true;
         Check(control.MovementPending, "a pending path blocks a transfer retry");
         auto.IsPathGenerating = false;

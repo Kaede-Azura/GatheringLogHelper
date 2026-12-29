@@ -15,10 +15,11 @@ internal sealed partial class MainWindow
     private static readonly string[] PreferenceTitles = ["采集与套装", "强心剂与修理", "背包清理", "界面与小窗"];
     private static readonly (string Command, string Description)[] GuideCommands =
     [
-        ("/glh", "开关窗口"), ("/glh mini", "切换小窗"),
-        ("/glh settings", "打开设置"), ("/glh guide", "回顾引导"),
-        ("/glh scan", "刷新笔记"), ("/glh pause", "暂停采集"),
-        ("/glh resume", "继续采集"), ("/glh stop", "停止采集")
+        (Plugin.Command, "开关窗口"), (Plugin.Command + " mini", "切换小窗"),
+        (Plugin.Command + " settings", "打开设置"), (Plugin.Command + " guide", "回顾引导"),
+        (Plugin.Command + " scan", "刷新笔记"), (Plugin.Command + " pause", "暂停采集"),
+        (Plugin.Command + " resume", "继续采集"), (Plugin.Command + " stop", "停止采集"),
+        (Plugin.Command + " status", "记录诊断"),
     ];
 
     // Dalamud prefixes the first line with the registered command and arrow.
@@ -130,7 +131,7 @@ internal sealed partial class MainWindow
 
     private void GuideHeader(GuideStep step, Vector2 at, float width)
     {
-        BoldLabel(at + V(0, 16), "欢迎使用 Gathering Log Helper", Text, 21);
+        BoldLabel(at + V(0, 16), "欢迎使用 " + Plugin.Title, Text, 21);
         var start = at + new Vector2(width - 340 * U, 27 * U);
         for (int i = 0; i < 3; ++i)
         {
@@ -220,7 +221,7 @@ internal sealed partial class MainWindow
     private void Notice()
     {
         float width = ImGui.GetContentRegionAvail().X;
-        float commands = Math.Max(Measure("/glh settings") + Measure("切换小窗") + 66 * U,
+        float commands = Math.Max(Measure(Plugin.Command + " settings") + Measure("切换小窗") + 66 * U,
             Math.Clamp(width * .29f, 250 * U, 350 * U));
         if (width - commands < 620 * U)
         {
@@ -276,7 +277,7 @@ internal sealed partial class MainWindow
             bool hover = ImGui.IsItemHovered();
             bool copied = JustCopied(command);
             DrawList.AddRectFilled(at, at + size, Col(hover ? Hover : Card), 4 * U);
-            Label(at + V(10, 9), command, command == "/glh stop" ? LeftColor : RightColor);
+            Label(at + V(10, 9), command, command == Plugin.Command + " stop" ? LeftColor : RightColor);
             Label(at + new Vector2(labelX, 9 * U), copied ? "已复制" : description, copied ? RightColor : Muted);
             Glyph(at + new Vector2(width - 16 * U, size.Y / 2), copied ? FA.Check : FA.Copy,
                 copied ? RightColor : hover ? Text : Dim, 14);
@@ -305,7 +306,7 @@ internal sealed partial class MainWindow
         NoticeText(("插件可自动传送、换职、移动、采集、修理及使用消耗品，请留意角色状态。", null));
         NoticeText(("连续采集默认", null), ("仅预览", RightColor), ("清理方案，实际舍弃需单独授权。", null),
             ("「单点测试并舍弃」", LeftColor), ("仅授权本次测试。舍弃后", null), ("无法找回", Bad), ("。", null));
-        NoticeText(("如需停止运行，请在聊天框输入 ", null), ("/glh stop", Text),
+        NoticeText(("如需停止运行，请在聊天框输入 ", null), (Plugin.Command + " stop", Text),
             ("。", null), ("关闭主窗口不会中断正在进行的采集。", Text));
         ImGui.Dummy(V(0, 2));
         GuideSection("采集策略");
@@ -330,7 +331,7 @@ internal sealed partial class MainWindow
         void NewLine() { pos.X = start.X; pos.Y += 23 * U; }
         foreach (var (value, ink) in spans)
         {
-            bool command = value == "/glh stop";
+            bool command = value == Plugin.Command + " stop";
             string rest = value;
             while (rest.Length > 0)
             {
@@ -497,6 +498,7 @@ internal sealed partial class MainWindow
         {
             case PreferencePage.Gathering:
                 GatheringPreferences(draft, draft: true);
+                LandingSetting(draft, draft: true);
                 GatheringExtras(draft, draft: true);
                 ImGui.Spacing();
                 RouteSummary(draft);

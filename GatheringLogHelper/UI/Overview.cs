@@ -219,7 +219,7 @@ internal sealed partial class MainWindow
                     if(group==0 && opens==0 && ImGui.MenuItem("移到下一站"))run.Prioritize(id);
                     if(group==0 && opens==0 && !run.Active)
                     {
-                        if(ImGui.MenuItem("单点测试并舍弃",false,StartIssue(id)==null))RequestStart(r, discardTestYield:true);
+                        if(ImGui.MenuItem(TestLabel,false,StartIssue(id)==null))RequestStart(r, discardTestYield:true);
                         Tip(StartIssue(id)??TestTip);
                         if(ImGui.MenuItem("单点测试（清理仅预览）",false,StartIssue(id)==null))RequestStart(r);
                         if(StartIssue(id) is { } reason)Tip(reason);
@@ -250,7 +250,7 @@ internal sealed partial class MainWindow
             if(group==0 && !run.Active && opens==0)
             {
                 ImGui.BeginDisabled(StartIssue(id)!=null);
-                try { if(Button("单点测试并舍弃"))RequestStart(r, discardTestYield:true); }
+                try { if(Button(TestLabel))RequestStart(r, discardTestYield:true); }
                 finally { ImGui.EndDisabled(); }
                 Tip(StartIssue(id)??TestTip);
                 ImGui.SameLine();

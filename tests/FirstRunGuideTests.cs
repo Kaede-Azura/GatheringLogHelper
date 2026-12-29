@@ -88,6 +88,35 @@ internal static class FirstRunGuideTests
             JsonConvert.DeserializeObject<Preferences>("""{"Navigation":99}""")!.Navigation == NavigationProvider.None,
             "new, legacy and unrecognized navigation preferences use automatic selection");
         draft.Navigation = NavigationProvider.Navex;
+        Check(legacy.LandingDistance == 6 && draft.LandingDistance == 6 && other.LandingDistance == 6,
+            "profiles without a landing preference and new guide drafts start at six meters");
+        Check(legacy.PreferRandomLanding && legacy.ReturnHomeBeforeGathering &&
+            draft.PreferRandomLanding && draft.ReturnHomeBeforeGathering &&
+            other.PreferRandomLanding && other.ReturnHomeBeforeGathering,
+            "new and upgraded profiles default to random standing positions and same-DC return");
+        Check(JsonConvert.DeserializeObject<Preferences>("""{"NavexLandingDistance":0}""")!.LandingDistance == 0 &&
+            JsonConvert.DeserializeObject<Preferences>("""{"NavexLandingDistance":8}""")!.LandingDistance == 8,
+            "preserve an existing Navex distance, including direct routes");
+        var inherited = new Preferences { LandingDistance = 9, UseGbrLanding = true, PreferRandomLanding = false };
+        var restored = JsonConvert.DeserializeObject<Preferences>(JsonConvert.SerializeObject(inherited))!;
+        Check(restored.LandingDistance == null && restored.UseGbrLanding && restored.CustomLandingDistance == 9 &&
+            !restored.PreferRandomLanding && restored.ReturnHomeBeforeGathering,
+            "inheriting GBR preserves both disabled landing controls across reloads");
+        var inheritedGuide = new FirstRunGuide(restored, 15);
+        inheritedGuide.Draft.UseGbrLanding = false;
+        Check(inheritedGuide.Draft.LandingDistance == 9 && !inheritedGuide.Draft.PreferRandomLanding &&
+            inheritedGuide.Draft.ReturnHomeBeforeGathering && restored.LandingDistance == null,
+            "unchecking inheritance restores manual options only in the draft");
+        var previous = JsonConvert.DeserializeObject<Preferences>("""{"LandingDistance":null}""")!;
+        Check(previous.UseGbrLanding && previous.CustomLandingDistance == 6,
+            "profiles with no saved manual distance have a six-meter fallback");
+        Check(JsonConvert.DeserializeObject<Preferences>("""{"LandingDistance":-1}""")!.LandingDistance == 0 &&
+            JsonConvert.DeserializeObject<Preferences>("""{"LandingDistance":99}""")!.LandingDistance == 10 &&
+            JsonConvert.DeserializeObject<Preferences>(JsonConvert.SerializeObject(new Preferences { LandingDistance = 0 }))!
+                .LandingDistance == 0, "bound the shared distance and preserve an explicit direct route");
+        draft.LandingDistance = 8;
+        draft.PreferRandomLanding = false;
+        draft.ReturnHomeBeforeGathering = false;
         Check(draft.Goal == GoalMode.Filtered && draft.NearbyFirst && !draft.ContinueNext && !draft.AutoMini &&
             draft.MinerGearset == 7 && draft.CordialPercent == 55 &&
             draft.DiscardForRun() == DiscardMode.Preview && draft.Protected.SetEquals([17u]) &&
@@ -115,8 +144,10 @@ internal static class FirstRunGuideTests
         Check(!legacy.GuideCompleted && legacy.MinerGearset == 7 && legacy.CordialPercent == 55 && legacy.Repair == RepairMode.Notify &&
             !guide.Complete(legacy, 12) && guide.Next() && guide.Draft.MinerGearset == 2, "back keeps edits in draft");
         var reopened = new FirstRunGuide(legacy, 12);
-        Check(legacy.Navigation == NavigationProvider.None && reopened.Draft.Navigation == NavigationProvider.None,
-            "testing and cancelling the guide leave the saved provider intact");
+        Check(legacy.Navigation == NavigationProvider.None && reopened.Draft.Navigation == NavigationProvider.None &&
+            reopened.Draft.LandingDistance == 6 && reopened.Draft.PreferRandomLanding &&
+            reopened.Draft.ReturnHomeBeforeGathering,
+            "testing and cancelling the guide leave the saved travel settings intact");
         Check(reopened.RemainingSeconds == 5 && !reopened.Acknowledged && reopened.Draft.MinerGearset == 7 &&
             legacy.Goal == GoalMode.Filtered && reopened.Draft.Goal == GoalMode.Filtered &&
             reopened.Draft.HiddenRetryLimit == 10,
@@ -148,6 +179,12 @@ internal static class FirstRunGuideTests
         var replay = new FirstRunGuide(config.For(12), 12);
         Check(replay.Draft.Navigation == NavigationProvider.Navex && config.For(13).Navigation == NavigationProvider.None,
             "completed guide stores only this character's chosen navigation provider");
+        replay.Draft.Navigation = NavigationProvider.Vnavmesh;
+        Check(replay.Draft.LandingDistance == 8 && config.For(13).LandingDistance == 6,
+            "landing distance survives reload and provider changes for this character only");
+        Check(!replay.Draft.PreferRandomLanding && !replay.Draft.ReturnHomeBeforeGathering &&
+            config.For(13).PreferRandomLanding && config.For(13).ReturnHomeBeforeGathering,
+            "completed guide saves random landing and same-DC return opt-outs per character");
         Check(replay.Draft.HiddenRetryLimit == 20 && config.For(13).HiddenRetryLimit == 10,
             "per-character hidden retry settings survive reload");
         Check(replay.Draft.Goal == GoalMode.All && config.For(13).Goal == GoalMode.BothNext,

@@ -47,6 +47,33 @@ internal sealed class Preferences
 
     public bool NearbyFirst;
     public NavigationProvider Navigation;
+    public const int DefaultLandingDistance = 6, MaxLandingDistance = 10;
+    public int CustomLandingDistance
+    {
+        get;
+        set => field = Math.Clamp(value, 0, MaxLandingDistance);
+    } = DefaultLandingDistance;
+    // Keep the old nullable setting and remember the slider while GBR controls the distance.
+    public bool ShouldSerializeCustomLandingDistance() => UseGbrLanding;
+    [Newtonsoft.Json.JsonIgnore]
+    public bool UseGbrLanding { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Include)]
+    public int? LandingDistance
+    {
+        get => UseGbrLanding ? null : CustomLandingDistance;
+        set
+        {
+            UseGbrLanding = value == null;
+            if (value is int distance) CustomLandingDistance = distance;
+        }
+    }
+    [Newtonsoft.Json.JsonProperty("NavexLandingDistance")]
+    private int LegacyNavexLandingDistance
+    {
+        set => LandingDistance = value;
+    }
+    public bool PreferRandomLanding = true;
+    public bool ReturnHomeBeforeGathering = true;
     [Newtonsoft.Json.JsonProperty("RegularFirst")]
     private bool LegacyRegularFirst { set => NearbyFirst = value; }
     public bool ContinueNext = true;

@@ -32,6 +32,15 @@ internal sealed class Visit(Route route, uint pointId, InventorySnapshot start, 
     internal long ClosedAt;
     private bool testHitConfirmed;
 
+    // The addon can disappear briefly during handoff, or expose integrity
+    // before the slots. An empty reader is not evidence of a missing item.
+    internal bool WaitForOpening(Frame? frame, long elapsed)
+    {
+        if (Planner.HasActed || frame is { Masterpiece: > 0 } or { Slots.Length: > 0 }) return false;
+        LastDecisionFrame = null;
+        return frame != null || elapsed < 1500;
+    }
+
     // A rejected action may have been processed after all. Never authorize
     // destructive work for this visit, even if the previous receipts match.
     internal DiscardMode CleanupMode(DiscardMode configured, bool pausing) =>

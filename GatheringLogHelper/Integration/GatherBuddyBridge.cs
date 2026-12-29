@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
@@ -12,6 +13,27 @@ using FFXIVClientStructs.FFXIV.Client.UI;
 using static GatheringLogHelper.Integration.StartupStatus;
 
 namespace GatheringLogHelper.Integration;
+
+internal readonly record struct LandingOptions(int? Distance, bool PreferRandom = false)
+{
+    internal bool OverridesGbr => Distance.HasValue;
+    internal string Description => Distance is int meters
+        ? $"提前降落距离 · {meters} 米" + (PreferRandom ? " · 使用 GBR 随机落点" : "")
+        : "降落距离和随机落点沿用 GBR 设置";
+
+    // GBR stores half-meter steps up to 50 m. The 0–10 slider only bounds local overrides.
+    internal float NavexDistance(float original) =>
+        Distance ?? (float.IsFinite(original) ? Math.Clamp(original, 0, 50) : 0);
+
+    internal void Apply(NavigationProvider provider, Action<string, object> set)
+    {
+        // GBR's combined route splices independent waypoint lists. Keep one
+        // GBR request for Navex, which manages both native plans itself.
+        if (provider == NavigationProvider.Navex) set("LandingDistance", 0f);
+        else if (Distance is int meters) set("LandingDistance", (float)meters);
+        if (OverridesGbr) set("DisableRandomLandingPositions", !PreferRandom);
+    }
+}
 
 /// <summary>
 /// Framework-thread only. All GBR objects belong to a single loaded plugin generation.
@@ -31,10 +53,12 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
     private const string BusyWithOtherTask = "GBR 正在为制作采集素材或交付收藏品。请先停止这些任务再开始。";
     private const string NavRebornConflict = "GBR 会优先使用 NavReborn。请先停用 NavReborn，再重新检查。";
     private Session? session;
+    internal Action<string>? Trace { get; set; }
     private ICallGateSubscriber<bool>? nativeMoving, nativePlanning;
     private ICallGateSubscriber<bool>? lifestreamBusy;
     private ICallGateSubscriber<ulong>? navexPlan;
     private ICallGateSubscriber<object>? navRebornStop;
+    private Func<bool>? canReplanVnav;
 
     // These handles stay on the original channels, including while GBR is routed to Navex.
     private string? MovementConflict(NavigationProvider owned = NavigationProvider.None)
@@ -68,11 +92,59 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
     public string Status => session == null ? "未连接 GBR" : session.Busy ? "正在等待 GBR 完成操作" :
         IsRunning ? (string)Read(AutoGather, "AutoStatus") : "已暂停";
 
+    // Keep the approach inside the current GBR run so cancellation, zoning and
+    // the handoff to Lifestream use the same owner as the rest of the route.
+    internal bool ApproachCrystal(Vector3 position, Vector3 crystal, int attempt, long now, out string result)
+    {
+        result = "等待移动或中转任务结束";
+        if (Recovery is not { } control || !CanPark || !control.CanApproach(crystal) ||
+            ReadLifestreamBusy() != false) return false;
+        if (!control.MovementPending)
+        {
+            if (MovementConflict() != null) return false;
+            var navex = Current.Navex;
+            var mesh = navex == null
+                ? pi.GetIpcSubscriber<Vector3, float, float, Vector3?>("vnavmesh.Query.Mesh.NearestPoint") : null;
+            Vector3? Nearest(Vector3 p) => navex != null ? navex.Nearest(p, 1.5f, 3) :
+                mesh?.HasFunction == true ? mesh.InvokeFunc(p, 1.5f, 3) : null;
+            if (RecoveryMovement.FindCrystalGround(position, crystal, attempt, Nearest) is { } floor &&
+                control.TryRouteToCrystal(crystal, floor) is bool accepted)
+            {
+                Trace?.Invoke($"[中转] 地面目标 {floor} · 距水晶 {Vector3.Distance(floor, crystal):0.0} 米 · 已接收 {accepted}");
+                result = accepted ? "正在前往水晶旁的地面" : "GBR 暂未接收靠近路线";
+                return accepted;
+            }
+        }
+        if (Vector3.Distance(position, crystal) > Core.IdyllshireTransferWatch.ApproachRadius)
+        {
+            result = "水晶旁暂无可用的地面路线";
+            return false;
+        }
+        if (RecoveryMovement.ApproachCrystal(position, crystal) is not { } step)
+        {
+            result = "未找到可走地面，短步检查未通过";
+            return false;
+        }
+        bool sent = control.Approach(crystal, step, now);
+        result = sent ? "向水晶靠近一步" : "短步移动不可用";
+        return sent;
+    }
+
     // Registration and metadata only. Do not call into GBR during an active run.
-    public StartupStatus InspectDependencies() => InspectBridge(Current.Provider, out _, out _);
+    public StartupStatus InspectDependencies() => InspectBridge(Current.Selection, out _, out _);
 
     private ICallGateSubscriber<bool> LifestreamBusy =>
         lifestreamBusy ??= pi.GetIpcSubscriber<bool>("Lifestream.IsBusy");
+
+    private ICallGateSubscriber<string, bool> CanVisitSameDC =>
+        pi.GetIpcSubscriber<string, bool>("Lifestream.CanVisitSameDC");
+    private ICallGateSubscriber<string, bool, string?, bool, int?, bool?, bool?, object> WorldTransfer =>
+        pi.GetIpcSubscriber<string, bool, string?, bool, int?, bool?, bool?, object>("Lifestream.TPAndChangeWorld");
+
+    // World travel and the local aethernet use separate Lifestream interfaces.
+    internal bool HomeWorldAvailable(DependencyState lifestream) =>
+        CheckInterfaces(lifestream, () => LifestreamBusy.HasFunction && CanVisitSameDC.HasFunction &&
+            WorldTransfer.HasAction) == DependencyState.Ready;
 
     // A provider can unload between the registration check and the call.
     // Never interpret an unreadable queue as permission to dispatch again.
@@ -80,6 +152,28 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
     {
         try { return LifestreamBusy.HasFunction ? LifestreamBusy.InvokeFunc() : null; }
         catch (Exception) { return null; }
+    }
+
+    // Explicitly select the same-DC workflow. Disable secondary teleports so
+    // Lifestream cannot send the player elsewhere just as gathering starts.
+    internal void RequestHomeWorld(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || ReadLifestreamBusy() != false)
+            throw new PluginMessageException("无法确认原服或 Lifestream 空闲状态，已停止。");
+        try
+        {
+            var canVisit = CanVisitSameDC;
+            var travel = WorldTransfer;
+            if (!canVisit.HasFunction || !travel.HasAction)
+                throw new PluginMessageException("Lifestream 回服接口不可用，请手动回到原服。");
+            if (!canVisit.InvokeFunc(name))
+                throw new PluginMessageException("Lifestream 暂时无法在当前大区返回原服，请手动回服。");
+            travel.InvokeAction(name, false, null, true, null, false, false);
+        }
+        catch (Exception ex) when (ex is not PluginMessageException)
+        {
+            throw new PluginMessageException("无法确认回服请求，采集已停止。请检查 Lifestream。", ex);
+        }
     }
 
     private StartupStatus InspectRegistration(NavigationProvider preferred, out IExposedPlugin? installed)
@@ -99,6 +193,7 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         var navex = CheckInterfaces(status.Navex, () => new NavexIpc(pi).Registered);
         return status.WithNavigation(native, navex, preferred, inSession: session != null) with
         {
+            HomeWorldAvailable = HomeWorldAvailable(status.Lifestream),
             Lifestream = CheckInterfaces(status.Lifestream, () =>
                 LifestreamBusy.HasFunction &&
                 pi.GetIpcSubscriber<string, bool>("Lifestream.AethernetTeleport").HasFunction)
@@ -148,6 +243,16 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
                 status = status.WithNavigation(status.Vnavmesh, DependencyState.InterfaceUnavailable, preferred,
                     inSession: session != null);
             }
+            if (status.Provider == NavigationProvider.Vnavmesh && status.Navex == DependencyState.Ready)
+            {
+                bool adapter = AppDomain.CurrentDomain.GetAssemblies().Any(a =>
+                    a.FullName?.StartsWith("vnavmesh,", StringComparison.OrdinalIgnoreCase) == true &&
+                    AssemblyLoadContext.All.Contains(AssemblyLoadContext.GetLoadContext(a)) &&
+                    a.GetType("NavexBridge.Plugin") != null);
+                status = status with { VnavmeshOnNavex = adapter };
+            }
+            if (session != null && status.Ready && status.Engine != session.Provider)
+                return status with { Conflict = "导航插件已切换，请重新检查后再开始。" };
             if (!pi.GetIpcSubscriber<bool>(PluginName + ".IsAutoGatherEnabled").HasFunction ||
                 !pi.GetIpcSubscriber<bool, object>(PluginName + ".SetAutoGatherEnabled").HasAction)
                 return status with { GbrIssue = $"GBR（{version}）自动采集暂时无法使用，请稍候。",
@@ -198,15 +303,18 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             .GetMethod("GetTemporaryGatherList", Flags)!.Invoke(null, null) != null ||
         (bool)Read(Read(root, "CollectableManager"), "IsRunning");
 
-    public StartupStatus TryStart(Func<StartupStatus, bool> validateRoutes, NavigationProvider preferred)
+    public StartupStatus TryStart(Func<StartupStatus, bool> validateRoutes, NavigationProvider preferred, LandingOptions landing)
     {
         if (session != null) throw new PluginMessageException("GLH 已连接 GBR，无法重复启动。请先停止当前任务。");
         // A click may have been queued just before another plugin was disabled.
         var status = Inspect(preferred, out var assembly, out var installed);
         if (!status.Ready || !validateRoutes(status)) return status;
+        if (landing.OverridesGbr && GbrCompatibility.Check(assembly!).LandingIssue is { } issue)
+            return status with { Conflict = "当前 GBR 不支持自定义提前降落距离，请勾选「沿用 GBR 设置」后重试。",
+                DebugDetail = $"GBR 提前降落距离 · {issue}" };
 
-        var candidate = new Session(assembly!, installed!, status.Provider == NavigationProvider.Navex
-            ? new NavexBridge(pi, new NavexIpc(pi), assembly!) : null);
+        var candidate = new Session(assembly!, installed!, status.Engine == NavigationProvider.Navex
+            ? new NavexBridge(pi, new NavexIpc(pi), assembly!, Trace) : null, landing, status.Provider, Trace);
         candidate.VerifyIdle();
         if (pi.GetIpcSubscriber<bool>(PluginName + ".IsAutoGatherEnabled").InvokeFunc())
             return status with { Conflict = GatheringEnabled };
@@ -246,29 +354,40 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         s.Verify();
     });
 
-    public void CheckSession() => Guard(() =>
+    public void CheckSession(bool allowNavexLanding) => Guard(() =>
     {
         var s = Current;
         s.Verify();
         if (s.OwnsRun && MovementConflict(s.Provider) is { } conflict)
             throw new PluginMessageException(conflict);
         if (s.OwnsRun && s.Navex != null)
-            s.Navex.Tick(s.Enabled && (Vector3)Read(s.Auto, "CurrentDestination") != default);
+            s.Navex.Tick(s.Enabled ? (Vector3)Read(s.Auto, "CurrentDestination") : default,
+                allowNavexLanding ? s.LandingDistance : 0);
     });
 
     public void CheckIdle() => Guard(Current.VerifyIdle);
 
-    public void Park() => Park(0);
+    // GBR can consume a freshly planned path on the next frame. Inspect only
+    // our own in-zone vnavmesh flight before the normal 100 ms controller tick.
+    internal bool WatchingVnavLanding => session is { OwnsRun: true, NativeLanding: not null };
 
-    /// <param name="pointId">The open node's IGameObject.BaseId, or 0 to pause without a visit.</param>
-    public void Park(uint pointId) => Guard(() =>
+    internal void CheckVnavLanding(Vector3 player)
+    {
+        if (session is { OwnsRun: true, NativeLanding: { } vnav } s && s.Installed)
+            vnav.Tick(s.LandingDistance, player, canReplanVnav ??= CanReplanVnav);
+    }
+
+    private bool CanReplanVnav() => session is { OwnsRun: true, NativeLanding: not null } s &&
+        MovementConflict() == null && s.CanReplan();
+
+    public void Park(IGameObject? point = null) => Guard(() =>
     {
         var s = Current;
         s.Verify();
         if (s.Busy)
             throw new PluginMessageException("GBR 仍在操作采集点，已停止。请等待操作结束后重新开始。");
-        if (pointId != 0)
-            s.RecordVisit(pointId);
+        if (point != null)
+            s.RecordVisit(point);
         s.Park();
         s.Verify();
     });
@@ -322,11 +441,12 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         internal bool MovementPending => steering != null || (bool)Read(auto, "IsPathGenerating") ||
             (bool)Read(unstuck, "IsRunning") || (bool)Read(auto, "IsPathing");
 
+        private bool CanSteer => steering == null && (bool)Read(auto, "Enabled") && !(bool)Read(auto, "Waiting") &&
+            !(bool)Read(auto, "IsPathGenerating") && !(bool)Read(unstuck, "IsRunning");
+
         internal bool PathActive(Vector3 position)
         {
-            if (steering != null || !(bool)Read(auto, "Enabled") || (bool)Read(auto, "Waiting") ||
-                (bool)Read(auto, "IsPathGenerating") || (bool)Read(unstuck, "IsRunning") ||
-                !(bool)Read(auto, "IsPathing")) return false;
+            if (!CanSteer || !(bool)Read(auto, "IsPathing")) return false;
             var destination = (Vector3)Read(auto, "CurrentDestination");
             float distance = Vector3.DistanceSquared(position, destination);
             return destination != default && float.IsFinite(distance) && distance > 4;
@@ -335,11 +455,46 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         internal bool Steer(Vector3 position, Vector3 goal, long now)
         {
             if (!PathActive(position)) return false;
+            return StartSteering(goal, now, stopPath: true);
+        }
+
+        // GBR may have already stopped at the edge of the interaction range.
+        // Never cancel a path to a different destination or stop an idle provider.
+        internal bool CanApproach(Vector3 crystal) => CanSteer && (!(bool)Read(auto, "IsPathing") ||
+            Vector3.DistanceSquared((Vector3)Read(auto, "CurrentDestination"), crystal) < .25f);
+
+        internal static MethodInfo? CrystalNavigationMethod(Type owner)
+        {
+            var method = owner.GetMethod("Navigate", BindingFlags.Public | BindingFlags.NonPublic |
+                BindingFlags.Instance | BindingFlags.ExactBinding,
+                [typeof(Vector3), typeof(bool), typeof(bool), typeof(uint?), typeof(bool)]);
+            return method is { IsGenericMethod: false } && method.ReturnType == typeof(void) ? method : null;
+        }
+
+        // null means no call was made. A rejected call may have queued a mount,
+        // so do not issue a second movement command in the same frame.
+        internal bool? TryRouteToCrystal(Vector3 crystal, Vector3 ground)
+        {
+            if (!CanApproach(crystal) || MovementPending ||
+                CrystalNavigationMethod(auto.GetType()) is not { } navigate) return null;
+            navigate.Invoke(auto, [ground, false, true, null, false]);
+            return (Vector3)Read(auto, "CurrentDestination") == ground &&
+                ((bool)Read(auto, "IsPathGenerating") || (bool)Read(auto, "IsPathing"));
+        }
+
+        internal bool Approach(Vector3 crystal, Vector3 goal, long now) =>
+            CanApproach(crystal) && StartSteering(goal, now, (bool)Read(auto, "IsPathing"));
+
+        private bool StartSteering(Vector3 goal, long now, bool stopPath)
+        {
             var controller = Field(unstuck, "_movementController");
             var desired = controller.GetType().GetField("DesiredPosition", Flags)!;
-            // Stop only GBR's current leg. Its task loop replans after the burst.
-            Call(auto, "StopNavigation");
-            navex?.Cancel();
+            if (stopPath)
+            {
+                // Stop only GBR's current leg. Its task loop replans after the burst.
+                Call(auto, "StopNavigation");
+                navex?.Cancel();
+            }
             try
             {
                 Call(unstuck, "Force");
@@ -387,6 +542,11 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         private nint restoreQuickGather;
         public object Auto { get; }
         public NavexBridge? Navex { get; }
+        private LandingOptions Landing { get; }
+        public float LandingDistance { get; private set; }
+        public VnavLanding? NativeLanding { get; }
+        public NavigationProvider Selection { get; }
+        public bool Installed => installed.IsLoaded;
         public NavexBridge.Backend? Router { get; }
         public NavigationProvider Provider => Navex == null ? NavigationProvider.Vnavmesh : NavigationProvider.Navex;
         public NavigationControl? Recovery { get; }
@@ -395,13 +555,19 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
         public bool Busy => (bool)Read(Read(Auto, "TaskManager"), "IsBusy");
         public bool Matches(Assembly assembly) => ReferenceEquals(assembly, root.Assembly);
 
-        public Session(Assembly assembly, IExposedPlugin installed, NavexBridge? navex)
+        public Session(Assembly assembly, IExposedPlugin installed, NavexBridge? navex, LandingOptions landing,
+            NavigationProvider selection, Action<string>? trace)
         {
             this.installed = installed;
             Navex = navex;
+            Landing = landing;
+            Selection = selection;
             context = AssemblyLoadContext.GetLoadContext(assembly)!;
             root = assembly.GetType("GatherBuddy.GatherBuddy", true)!;
             Auto = Read(root, "AutoGather");
+            // GBR can also correct a fixed standing position when randomization is off.
+            if (navex == null && landing.Distance is > 0)
+                NativeLanding = VnavLanding.Create(Auto, trace);
             var report = GbrCompatibility.Check(assembly);
             if (report.NavexIssue == null) Router = navex?.Router ?? NavexBridge.GetBackend(assembly);
             if (report.RecoveryIssue == null)
@@ -414,6 +580,13 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             list = Activator.CreateInstance(assembly.GetType("GatherBuddy.AutoGather.Lists.AutoGatherList", true)!)!;
             Property(list, "Name").SetValue(list, $"GLH-{Guid.NewGuid():N}");
             Property(list, "Description").SetValue(list, "GLH 临时导航清单，结束后自动移除。");
+        }
+
+        public bool CanReplan()
+        {
+            if (!OwnsRun || !Enabled || Busy || target == null || RunningOtherTask(root)) return false;
+            Verify();
+            return true;
         }
 
         public void VerifyIdle()
@@ -501,13 +674,12 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
             foreach (var name in DisabledOptions)
                 Override(options, name, false);
             Override(options, "UseNavigation", true);
+            // Capture this leg's native distance before disabling GBR's combined routing.
+            if (Navex != null || NativeLanding != null)
+                LandingDistance = Landing.NavexDistance((float)Read(options, "LandingDistance"));
+            Landing.Apply(Provider, (name, value) => Override(options, name, value));
             if (Navex != null)
-            {
-                // Have GBR request one path after mounting. Navex plans and executes
-                // the complete hybrid route, including its own landing segment.
-                Override(options, "LandingDistance", 0f);
                 Override(options, "MoveWhileMounting", false);
-            }
             // Give the three ordered attempts priority over GBR's default random
             // movement. Restore the user's threshold with the other overrides.
             if (Recovery != null && (float)Read(options, "NavResetThreshold") < 30f)
@@ -528,17 +700,15 @@ internal sealed class GatherBuddyBridge(IDalamudPluginInterface pi) : IDisposabl
 
         // GBR normally records visits after the window closes. We relinquish its
         // navigator on arrival, so replicate that step while the target is valid.
-        public void RecordVisit(uint pointId)
+        public void RecordVisit(IGameObject point)
         {
-            if (!OwnsRun || target == null) return;
-            var targets = (ITargetManager)Read(root.Assembly.GetType("GatherBuddy.Dalamud", true)!, "Targets");
-            var point = targets.Target?.BaseId == pointId ? targets.Target : targets.PreviousTarget;
+            if (!OwnsRun || target == null || point.ObjectKind != ObjectKind.GatheringPoint) return;
+            uint pointId = point.BaseId;
             var node = ((IEnumerable)Read(target, "NodeList")).Cast<object>()
                 .FirstOrDefault(n => ((IDictionary)Read(n, "WorldPositions")).Contains(pointId));
             if (node == null) return;
 
-            if (point?.ObjectKind == ObjectKind.GatheringPoint && point.BaseId == pointId)
-                Call(Field(Auto, "_activeItemList"), "MarkVisited", point);
+            Call(Field(Auto, "_activeItemList"), "MarkVisited", point);
             int size = ((IDictionary)Read(node, "WorldPositions")).Count;
             if (Convert.ToInt32(Read(node, "NodeType")) is not (0 or 2) || size <= 2) return;
             // GBR's regular/ephemeral point ring remembers two or four world IDs.

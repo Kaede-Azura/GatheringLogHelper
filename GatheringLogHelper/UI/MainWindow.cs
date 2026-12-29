@@ -141,7 +141,7 @@ internal sealed partial class MainWindow(RunController run, Action save,
             else ImGui.SetNextWindowSize(V(960,648), ImGuiCond.FirstUseEver);
             ImGui.SetNextWindowSizeConstraints(V(724,480),new Vector2(float.MaxValue));
         }
-        bool draw=ImGui.Begin("Gathering Log Helper###GLH2", ImGuiWindowFlags.NoTitleBar |
+        bool draw=ImGui.Begin(Plugin.Title + "###GLH2", ImGuiWindowFlags.NoTitleBar |
             ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         try
         {
@@ -197,8 +197,8 @@ internal sealed partial class MainWindow(RunController run, Action save,
         if(logo!=null && logo.TryGetWrap(out var wrap,out _))
             DrawList.AddImage(wrap.Handle,origin+V(8,3),origin+V(32,27));
         else Glyph(origin+V(20,15),FA.Leaf,RightColor,16);
-        Label(origin+V(35,7),"Gathering Log Helper",Text,15);
-        Label(origin+V(43,8)+new Vector2(Measure("Gathering Log Helper",15),0),Version,Dim,14);
+        Label(origin+V(35,7),Plugin.Title,Text,15);
+        Label(origin+V(43,8)+new Vector2(Measure(Plugin.Title,15),0),Version,Dim,14);
         TotalLine(origin+V(0,30),width);
         float buttons = guide == null ? 92 : 62;
         Drag(origin,new Vector2(width-(buttons+4)*U,30*U),"##title");

@@ -11,10 +11,11 @@ internal sealed partial class MainWindow
 {
     private static readonly (string Title, string Keywords)[] Categories =
     [
-        ("采集", "采集目标 全部缺失 两职业下一成就 自选清单 按条件采集 筛选 累计目标 仅职业专属 共享 路线优先级 限时优先 就近优先 距离 成就 连续失败后换站 隐藏素材重试次数 未出现 冷却 眼力 换区 重试 成功率 强心剂 GP 阈值 强心剂阈值 隐藏 水晶 常驻 限时 赶路 传承录 套装 沿用 GBR 设置 装备 换装 采矿工 园艺工 MIN BTN 装备修理 自动修理 自行修理 暗物质 耐久 提醒"),
+        ("采集", "采集目标 全部缺失 两职业下一成就 自选清单 按条件采集 筛选 累计目标 仅职业专属 共享 路线优先级 限时优先 就近优先 距离 成就 连续失败后换站 隐藏素材重试次数 未出现 冷却 眼力 换区 重试 成功率 强心剂 GP 阈值 强心剂阈值 隐藏 水晶 常驻 限时 赶路 传承录 套装 沿用 GBR 设置 装备 换装 采矿工 园艺工 MIN BTN 装备修理 自动修理 自行修理 暗物质 耐久 提醒"
+            + " 采集前返回原服 原始服务器 回服 跨服 跨界 Lifestream"),
         ("收藏品与升华", "提纯 慎重提纯 满值 1000 连采 连续采集 保护名单 不定性原料"),
         ("背包清理", "安全丢弃 完整丢弃 谨慎舍弃 完整舍弃 保护名单 库存 保留 预览 授权 收藏品 老主顾 第三档 精选 600"),
-        ("集成与诊断", "GBR GatherBuddy Reborn vnavmesh Navex Lifestream 导航 脱困 连接 前置插件 依赖 中转 田园郡 龙堡内陆低地 传承录 老主顾 解锁 兼容 版本 接口 重新检查 刷新 单点测试 调试日志"),
+        ("集成与诊断", "GBR GatherBuddy Reborn vnavmesh Navex Lifestream 导航 降落距离 降落点 提前降落 随机落点 沿用 GBR 设置 落地 飞行 步行 脱困 连接 前置插件 依赖 中转 田园郡 龙堡内陆低地 传承录 老主顾 解锁 兼容 版本 接口 重新检查 刷新 单点测试 调试日志 一键导出日志 ZIP 日志路径 GLH.log"),
         ("界面", "职业 配色 颜色 小窗 自动切换 不透明度 简略 标准 首次引导 使用须知 阅读须知 采集策略 免责声明 环境检查 采集偏好"),
     ];
     private const string CautiousDiscardDescription =
@@ -42,6 +43,7 @@ internal sealed partial class MainWindow
     private bool showRawLog, resetEventScroll;
     private DateTime? selectedReport;
     private long copiedUntil, debugCopiedUntil;
+    private Task<string?>? logExport;
 
     private void ResetPermissions()
     {
@@ -191,10 +193,16 @@ internal sealed partial class MainWindow
 
     private void SettingLabel(string label, float controlWidth, string? tip = null)
     {
+        float right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        SettingTitle(label, tip);
+        ImGui.SameLine(right - controlWidth);
+    }
+
+    private void SettingTitle(string label, string? tip)
+    {
         var line = ImGui.GetCursorScreenPos() - V(0, 3);
         Rule(line, ImGui.GetContentRegionAvail().X, U, true);
         ImGui.AlignTextToFramePadding();
-        float right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
         ImGui.TextColored(Muted, label);
         if (tip != null)
         {
@@ -202,11 +210,11 @@ internal sealed partial class MainWindow
             Icon(FontAwesomeIcon.QuestionCircle, Dim);
             Tip(tip);
         }
-        ImGui.SameLine(right - controlWidth);
     }
 
-    private void SettingToggle(string label, ref bool value, string? tip = null, bool draft = false)
+    private void SettingToggle(string label, ref bool value, string? tip = null, bool draft = false, bool enabled = true)
     {
+        if (!enabled) ImGui.BeginDisabled();
         SettingLabel(label, 42 * U, tip);
         var screen = ImGui.GetCursorScreenPos();
         if (ImGui.InvisibleButton("##" + label, new Vector2(42 * U, ImGui.GetFrameHeight())))
@@ -216,8 +224,10 @@ internal sealed partial class MainWindow
         }
         var draw = ImGui.GetWindowDrawList();
         var top = screen + new Vector2(0, ImGui.GetFrameHeight() / 2 - 11 * U);
-        draw.AddRectFilled(top, top + new Vector2(42, 22) * U, Col(value ? Accent : Border), 11 * U);
-        draw.AddCircleFilled(top + new Vector2(value ? 31 : 11, 11) * U, 8 * U, Col(value ? Bg : Muted));
+        bool on = enabled && value;
+        draw.AddRectFilled(top, top + new Vector2(42, 22) * U, Col(on ? Accent : Border), 11 * U);
+        draw.AddCircleFilled(top + new Vector2(on ? 31 : 11, 11) * U, 8 * U, Col(on ? Bg : Muted));
+        if (!enabled) ImGui.EndDisabled();
     }
 
     private bool SettingNumber(string label, ref int value, int min, int max, int step, string suffix, string? tip = null)
@@ -246,6 +256,9 @@ internal sealed partial class MainWindow
 
     private void GatheringExtras(Preferences p, bool draft)
     {
+        SettingToggle("采集前返回原服", ref p.ReturnHomeBeforeGathering, run.Startup.HomeWorldAvailable
+            ? "使用 Lifestream 返回同一大区的原始服务器。"
+            : "Lifestream 的回服功能暂不可用。恢复后会沿用已保存的设置。", draft, enabled: run.Startup.HomeWorldAvailable);
         if (SettingNumber("连续失败后换站", ref p.MissLimit, 1, 20, 1, " 次",
             "同一站连续失败达到设定次数后，先去别的站，稍后再试。达到两倍次数后，本次运行不再前往。\n隐藏目标未出现或只采水晶刷新时，不计入失败。") && !draft) Changed();
         if (SettingNumber("隐藏素材重试次数", ref p.HiddenRetryLimit, Preferences.MinHiddenRetries,
@@ -654,10 +667,13 @@ internal sealed partial class MainWindow
         finally { ImGui.EndPopup(); }
     }
 
-    private const string TestTip = "只采这一站，结束后舍弃本次所得。";
+    private const string TestLabel = "单点测试并舍弃";
+    private const string TestTip =
+        "只采这一站，结束后舍弃本次所得。\n进点后，GLH 会清空 GBR 的临时导航清单并接手采集。";
     private string? TestResultText => run.TestSucceeded switch
     {
         true => "单点测试结束 · 成功",
+        false when run.ShowNotice => "单点测试失败 · " + run.Status.Replace("单点测试结束 · ", ""),
         false => "单点测试结束 · 失败",
         null => null
     };
@@ -695,7 +711,7 @@ internal sealed partial class MainWindow
         }
         ImGui.PushID(testDestination);
         ImGui.BeginDisabled(issue != null || StartRequested != null || EquipRequested != null);
-        if (Button("单点测试并舍弃") && target != null) RequestStart(target, discardTestYield: true);
+        if (Button(TestLabel) && target != null) RequestStart(target, discardTestYield: true);
         ImGui.EndDisabled();
         Tip(issue ?? TestTip);
         ImGui.PopID();
@@ -704,7 +720,12 @@ internal sealed partial class MainWindow
         ImGui.PushStyleColor(ImGuiCol.Text, issue == null ? Text : Muted);
         ImGui.TextWrapped(issue ?? testDestination);
         ImGui.PopStyleColor();
-        if (StartRequested == null && TestResultText is { } result) ImGui.TextColored(Warn, result);
+        if (StartRequested == null && TestResultText is { } result)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, run.TestSucceeded == true ? Accent : Warn);
+            ImGui.TextWrapped(result);
+            ImGui.PopStyleColor();
+        }
         ImGui.Spacing();
     }
 
@@ -738,6 +759,96 @@ internal sealed partial class MainWindow
         }
     }
 
+    private void LandingSetting(Preferences p, bool draft)
+    {
+        ImGui.BeginDisabled(run.Active || StartRequested != null);
+        bool random = p.PreferRandomLanding;
+        ImGui.BeginDisabled(p.UseGbrLanding);
+        SettingToggle("使用 GBR 随机落点", ref random, "从 GBR 记录的站位中随机选择采集位置。", draft: true);
+        ImGui.EndDisabled();
+        if (p.PreferRandomLanding != random)
+        {
+            p.PreferRandomLanding = random;
+            run.ClearTestResult();
+            if (!draft) save();
+        }
+        float width = ImGui.GetContentRegionAvail().X;
+        float right = ImGui.GetCursorPosX() + width;
+        float edge = ImGui.GetCursorScreenPos().X + width;
+        SettingTitle("提前降落距离", "会尝试提前降落再步行。");
+        if (!p.UseGbrLanding)
+        {
+            ImGui.SameLine(0, 10 * U);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Dim, "0m直达采集点");
+        }
+
+        float fixedWidth = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X + Measure(FollowGbrLabel) + 14 * U;
+        float available = edge - ImGui.GetItemRectMax().X - 16 * U;
+        float controls = Math.Min(width, fixedWidth + 220 * U);
+        if (available >= fixedWidth + 100 * U)
+            ImGui.SameLine(right - Math.Min(controls, available));
+        else
+            ImGui.SetCursorPosX(right - controls);
+
+        bool inherit = p.UseGbrLanding;
+        if (ImGui.Checkbox(FollowGbrLabel, ref inherit))
+        {
+            p.UseGbrLanding = inherit;
+            run.ClearTestResult();
+            if (!draft) save();
+        }
+        Tip("沿用 GBR 的距离和随机落点设置。");
+        ImGui.SameLine(0, 14 * U);
+        ImGui.BeginDisabled(inherit);
+        int distance = p.CustomLandingDistance;
+        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
+        if (ImGui.SliderInt("##landing-distance", ref distance, 0, Preferences.MaxLandingDistance, "%d 米",
+            ImGuiSliderFlags.AlwaysClamp))
+        {
+            p.CustomLandingDistance = distance;
+            run.ClearTestResult();
+        }
+        if (ImGui.IsItemDeactivatedAfterEdit() && !draft) save();
+        ImGui.EndDisabled();
+        ImGui.EndDisabled();
+    }
+
+    private static async Task<string?> ExportLog(DiagnosticLog file)
+    {
+        try { return await file.ExportAsync().ConfigureAwait(false); }
+        catch (Exception) { return null; }
+    }
+
+    private void LogControls(DiagnosticLog file)
+    {
+        bool exporting = logExport is { IsCompleted: false };
+        ImGui.BeginDisabled(exporting);
+        if (Button(exporting ? "正在导出…" : "一键导出日志"))
+        {
+            run.WriteStatus();
+            logExport = ExportLog(file);
+        }
+        ImGui.EndDisabled();
+        Tip("打包当前状态、GLH.log 和最近 24 小时内的 GLH.log.old，仅保存到本机。");
+        ImGui.SameLine();
+        if (Button("记录当前状态")) run.WriteStatus();
+        ImGui.SameLine();
+        if (Button("复制日志路径")) ImGui.SetClipboardText(file.Path);
+        if (logExport is { IsCompletedSuccessfully: true } done)
+        {
+            if (done.Result is { } archive)
+            {
+                ImGui.TextWrapped($"已导出 · {archive}");
+                if (Button("复制压缩包路径")) ImGui.SetClipboardText(archive);
+            }
+            else ImGui.TextColored(Warn, "导出失败，请检查日志文件、磁盘空间和写入权限后重试。");
+        }
+        ImGui.TextWrapped($"本地日志 · {file.Path}");
+        if (file.Error is { } error) ImGui.TextColored(Warn, error);
+        ImGui.TextColored(Dim, $"输入 {Plugin.Command} status 可记录当前状态。GLH.log.old 超过 24 小时自动清理。");
+    }
+
     private void DiagnosticSettings(Preferences p)
     {
         void CheckLine(string label, bool ok, string detail, string? failure = null)
@@ -755,6 +866,7 @@ internal sealed partial class MainWindow
         if (run.Startup.RecoveryIssue != null)
             ImGui.TextWrapped("内置脱困当前不可用，已改用 GBR 自带脱困。详细原因见调试日志。");
         NavigationChoices(p, Math.Clamp(ImGui.GetContentRegionAvail().X - 295 * U, 110 * U, 275 * U), draft: false);
+        LandingSetting(p, draft: false);
         CheckLine("Lifestream（中转）", run.Startup.LifestreamReady, "可用", StartupStatus.Describe(run.Startup.Lifestream));
         if (!run.Startup.LifestreamReady)
             ImGui.TextWrapped("经田园郡自动前往龙堡内陆低地需要启用 Lifestream。\n暂不可用时可手动进入该区域，其他区域照常采集。");
@@ -768,6 +880,7 @@ internal sealed partial class MainWindow
         ImGui.TextWrapped($"可在「采集」中指定各职业套装。选择「{FollowGbrLabel}」时，套装名称取自 GBR 的「通用 → 套装名称」。");
         if (ImGui.CollapsingHeader("调试日志###settings-debug"))
         {
+            if (run.Diagnostics is { } file) LogControls(file);
             var details = run.DebugInfo;
             if (string.IsNullOrWhiteSpace(details))
             {

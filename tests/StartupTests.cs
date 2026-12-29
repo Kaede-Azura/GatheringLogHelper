@@ -124,6 +124,12 @@ internal static class StartupTests
             Check(!unavailable.Ready && unavailable.Provider == NavigationProvider.None &&
                   unavailable.Reason!.Contains("Navex"), "Navex unavailable is not a ready navigation provider");
         }
+        var native = StartupStatus.CheckPlugins([gbr, nav, navex], out _, NavigationProvider.Vnavmesh);
+        var adapter = native with { VnavmeshOnNavex = true };
+        Check(native.Engine == NavigationProvider.Vnavmesh && adapter.Provider == NavigationProvider.Vnavmesh &&
+            adapter.Engine == NavigationProvider.Navex && adapter.NavigationSummary.Contains("兼容桥") &&
+            adapter.WithNavigation(DependencyState.Ready, DependencyState.Disabled, NavigationProvider.Vnavmesh)
+                .Engine == NavigationProvider.Vnavmesh, "route the vnavmesh compatibility bridge through its actual Navex engine");
         foreach (var plugins in new IExposedPlugin[][] { [gbr, nav], [gbr, navex], [gbr, nav, navex], [navex, nav, gbr],
                      [gbr, navOff, navex], [gbr, nav, navexOff] })
         {

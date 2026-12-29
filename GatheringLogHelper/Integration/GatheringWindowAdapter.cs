@@ -1,10 +1,12 @@
 using System.Collections;
 using System.Reflection;
 using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.Player;
 using Lumina.Text.ReadOnly;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.Event;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using GatheringLogHelper.Core;
@@ -47,6 +49,29 @@ internal sealed unsafe class GatheringWindowAdapter(IGameGui gui, ICondition con
     public bool Gathering => conditions[ConditionFlag.Gathering] || conditions[ConditionFlag.ExecutingGatheringAction];
     public bool Busy => conditions[ConditionFlag.ExecutingGatheringAction] ||
         ActionManager.Instance() == null || ActionManager.Instance()->AnimationLock > 0;
+
+    // Opening an interaction by object ID need not set the player's target.
+    // Read IDs only while the gathering window is open, never cache event pointers.
+    internal ulong InteractionObjectId(ulong? selected, ulong recent)
+    {
+        var events = EventFramework.Instance();
+        if (events == null) return selected ?? recent;
+        ulong scene = events->SceneGameObjectId.Id;
+        if (scene is 0 or 0xE0000000 || objects.SearchById(scene)?.ObjectKind != ObjectKind.GatheringPoint)
+            scene = 0;
+        return GatheringObjectId(events->EventState1, events->EventState2, scene, selected, recent);
+    }
+
+    internal static ulong GatheringObjectId(in EventState first, in EventState second, ulong scene, ulong? selected, ulong recent)
+    {
+        static ulong Point(in EventState state) => state.EventId.ContentId == EventHandlerContent.GatheringPoint &&
+            state.ObjectId.Id != 0xE0000000 ? state.ObjectId.Id : 0;
+        ulong a = Point(first), b = Point(second);
+        if (a != 0 && b != 0 && a != b) return 0;
+        ulong current = a != 0 ? a : b != 0 ? b : scene;
+        if (current == 0) return selected ?? recent;
+        return selected != null && selected != current ? 0 : current;
+    }
 
     // The screen can still be fading after BetweenAreas clears. Leave the
     // aethernet menu and its destination selection entirely to Lifestream.

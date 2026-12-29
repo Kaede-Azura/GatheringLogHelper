@@ -60,7 +60,7 @@ internal sealed class NavexBridge
     private Exception? fault;
     internal bool Bound { get; private set; }
 
-    internal NavexBridge(IDalamudPluginInterface pi, INavexApi api, Assembly gbr)
+    internal NavexBridge(IDalamudPluginInterface pi, INavexApi api, Assembly gbr, Action<string>? trace = null)
     {
         this.pi = pi;
         this.gbr = gbr;
@@ -68,7 +68,7 @@ internal sealed class NavexBridge
         var release = new Slot(pi.GetIpcSubscriber<ulong, object>("Navex.Plan.Release"), true);
         var original = release.Handler ?? throw new PluginMessageException("Navex 尚未就绪，请稍后重新检查。");
         // A fresh instance can reuse both the plan ID and map epoch.
-        navigation = new(api, () => ReferenceEquals(original, release.Handler));
+        navigation = new(api, () => ReferenceEquals(original, release.Handler), trace);
     }
 
     internal static bool Available(IDalamudPluginInterface pi, bool routed = false)
@@ -156,7 +156,7 @@ internal sealed class NavexBridge
     internal void Bind()
     {
         if (Bound || !Available(pi, Router != null)) throw Conflict();
-        navigation.Tick(false);
+        navigation.Tick(default);
         try
         {
             var ready = pi.GetIpcProvider<bool>(Prefix + Channels[0]);
@@ -235,15 +235,18 @@ internal sealed class NavexBridge
         }
     }
 
-    internal void Tick(bool hasDestination)
+    internal void Tick(Vector3 destination, float landingDistance = 0)
     {
         if (fault != null)
             throw fault as PluginMessageException ?? new PluginMessageException("Navex 操作失败，已停止。请检查导航状态。", fault);
         foreach (var binding in bindings)
             if (!binding.OwnsHandler || !binding.Routed) throw Conflict();
         if (Bound) Router?.Refresh();
-        navigation.Tick(hasDestination);
+        navigation.Tick(destination, landingDistance);
     }
+
+    internal Vector3? Nearest(Vector3 point, float horizontal, float vertical) =>
+        Bound ? navigation.Nearest(point, horizontal, vertical) : null;
 
     internal void Cancel() => navigation.Cancel();
 

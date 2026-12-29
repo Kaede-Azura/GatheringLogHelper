@@ -1,5 +1,6 @@
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Game.Player;
 using Dalamud.Plugin.Services;
 using GatheringLogHelper.Core;
@@ -12,7 +13,8 @@ namespace GatheringLogHelper.Services;
 internal sealed partial class RunController(IClientState client, IPlayerState player, ICondition condition, IDataManager data,
     IUnlockState unlocks, IObjectTable objects, ITargetManager targets, IPluginLog log, GatheringLogService notebook,
     AchievementService achievements, GatherBuddyBridge gbr, GatheringWindowAdapter window,
-    InventoryService inventory, DiscardService discard, EquipmentInspector equipment, IRepairWindow repairWindow)
+    InventoryService inventory, DiscardService discard, EquipmentInspector equipment, IRepairWindow repairWindow,
+    IPartyList party)
 {
     public Phase State { get; private set; }
     public StartupStatus Startup { get; private set; } = StartupStatus.Pending;
@@ -26,6 +28,36 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     public bool Active => State != Phase.Idle;
     private string? status, lastDiagnostic;
     public string Status { get => status ?? "待机"; private set => status = value; }
+    internal DiagnosticLog? Diagnostics { get; private set; }
+
+    internal void AttachLog(DiagnosticLog file)
+    {
+        Diagnostics = file;
+        gbr.Trace = file.Write;
+        file.Write($"[加载] {Plugin.Title} {typeof(Plugin).Assembly.GetName().Version} · {Plugin.Command} status");
+    }
+
+    // Only cached run state is read here, even during loading, a failed handoff or plugin unload.
+    internal string WriteStatus()
+    {
+        var route = Current ?? TestRoute;
+        string summary = $"{State} · {Startup.NavigationSummary} · {Status}";
+        if (Diagnostics == null) return summary;
+        Diagnostics.Write($"[诊断] {summary} · 阶段耗时 {(since == 0 || !Active ? 0 : Now - since)} ms" +
+            $" · 区域 {liveTerritory} · 职业 {World?.Job} · GP {Gp}/{MaxGp} · 单点 {OneNode} · 暂停 {Paused} · 切区 {Transiting}" +
+            $" · GBR {Startup.GbrCompatibility} · Lifestream {Startup.Lifestream}");
+        if (route != null)
+            Diagnostics.Write($"[诊断] 目标区域 {route.Node.TerritoryId} · 站点 #{route.Node.BaseId} {route.Node.Place}" +
+                $" · 物品 #{route.Anchor.ItemId} {route.Anchor.Name} · 距离 {Distance?.ToString("0.0") ?? "未知"} · 采集点 #{Node?.PointId ?? lastPoint}" +
+                $" · 已进点 {gatheringStarted || Node != null} · 等待核对 {State == Phase.Navigating && confirmingPointSince != null}" +
+                $" · 寻路脱困 {navigationWatch.Attempts} 次 · 水晶改道 {transferWatch?.GroundRoutes ?? 0} 次 · 靠近水晶 {transferWatch?.Approaches ?? 0} 次" +
+                $" · 中转失败 {transferWatch?.Failures ?? 0} 次");
+        if (Node != null)
+            Diagnostics.Write($"[诊断] 已操作 {Node.Planner.HasActed} · 待确认 {Node.Pending?.Action.Step} · {ActionText}" +
+                $" · 耐久 {LiveFrame?.Integrity}/{LiveFrame?.Max} · 栏位 {LiveFrame?.Slots.Length ?? 0}" +
+                $" · 已确认入包 {Node.Receipts.Values.Sum()} 件 · 满值采集 {Node.ConfirmedRolls} 次");
+        return summary;
+    }
     public bool ShowNotice => !Active && status != null;
     public string DebugInfo => string.Join(Environment.NewLine,
         new[] { Startup.DebugDetail, Startup.RecoveryIssue, lastDiagnostic }
@@ -74,6 +106,8 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     public uint ActionItemId { get; private set; }
     public string LastResult { get; private set; } = "";
     public bool Waiting { get; private set; }
+    private HomeWorldReturn? homeReturn;
+    public bool ReturningHome => homeReturn != null;
     private bool needsServerTime;
     public bool WaitingForServerTime => Waiting && needsServerTime;
     private BagStability? bagWait;
@@ -126,13 +160,15 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     private NavigationWatch navigationWatch = new();
     private long nextMovementSample;
     private IdyllshireTransferWatch? transferWatch;
-    private long nextTransferSample;
+    private long nextTransferSample, nextTransferLog;
+    private uint liveTerritory;
     private readonly HashSet<uint> reportedLate = [];
     private bool reportedTransfer;
     private long lastAreaCheck;
     private bool nearbyPoint;
     private ulong objectId;
     private long seenAt;
+    private long? confirmingPointSince;
     private const int LeavePromptTimeout = 3500;
     private static long Now => Environment.TickCount64;
 
@@ -150,6 +186,9 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
 
     private void Note(string text, EventKind kind = EventKind.Normal, string? detail = null)
     {
+        Diagnostics?.Write($"[{State} {kind}] {text}");
+        if (Diagnostics != null && detail?.StartsWith("栏位核对", StringComparison.Ordinal) == true)
+            Diagnostics.Write($"[诊断] {detail}");
         Status = text;
         RunHistory.Append(History, RunEvent.Create(text, kind, detail));
         ++HistoryRevision;
@@ -157,6 +196,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
 
     private void ClearRun()
     {
+        homeReturn = null;
         ClearRepair();
         RepairInfo = null;
         GearsetNotice = null;
@@ -215,10 +255,14 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             if (GearsetIssue() is { } issue) { Status = issue; return false; }
             return true;
         }
-        Startup = gbr.TryStart(CheckRoutes, oneNode && guideDraft != null ? guideDraft.Navigation : profile.Navigation);
+        var navigation = oneNode && guideDraft != null ? guideDraft : profile;
+        var landing = new LandingOptions(navigation.LandingDistance, navigation.PreferRandomLanding);
+        Diagnostics?.Write($"[启动] {(oneNode ? "单点测试" : "自动采集")} · 导航 {navigation.Navigation} · {landing.Description}");
+        Startup = gbr.TryStart(CheckRoutes, navigation.Navigation, landing);
         if (!gbr.IsActive)
         {
-            if (oneNode && Startup.Reason is { } reason) Status = reason;
+            if (Startup.Reason is { } reason) Status = reason;
+            Diagnostics?.Write($"[启动失败] {Status}");
             return;
         }
         if (StartedAt != null && History.Count > 0)
@@ -227,6 +271,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             if (Reports.Count > 5) Reports.RemoveAt(5);
         }
         ClearRun();
+        Diagnostics?.Write($"[就绪] {Startup.NavigationSummary} · GBR {Startup.GbrCompatibility} · Lifestream {Startup.Lifestream}");
         StartedAt = DateTime.Now;
         clock.Start(Now);
         // Going back from preferences to the check page may add protections, never remove saved ones.
@@ -251,6 +296,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             DiscardMode.Preview => oneNode ? "单点测试，仅预览" : "仅预览",
             _ => "保留全部"
         }), detail: Startup.DebugDetail);
+        Note(landing.Description, EventKind.Detail);
         if (Startup.RecoveryIssue is { } recoveryIssue)
             Note("内置脱困当前不可用，已改用 GBR 自带脱困。详细原因见调试日志。", EventKind.Issue, recoveryIssue);
         var missing = Entries.Where(e => !e.Gathered && selection!.Filter.AcceptAtNode(e)).ToArray();
@@ -264,12 +310,22 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             .DistinctBy(n => n.FolkloreItemId).ToArray();
         foreach (var n in locked) Note($"已跳过 · {n.FolkloreBook} · {n.FolkloreReason}", EventKind.Issue);
         Change(Phase.Planning);
+        if (Startup.HomeWorldAvailable && navigation.ReturnHomeBeforeGathering &&
+            (player.HomeWorld.RowId == 0 || player.CurrentWorld.RowId != player.HomeWorld.RowId))
+        {
+            homeReturn = new(player.HomeWorld.RowId, Now);
+            Note("正在检查原始服务器。");
+        }
         ClearTestResult();
     }
 
     public void Stop(string message, EventKind kind = EventKind.Issue, string? detail = null,
         bool recordedInBag = false, bool testPassed = false)
     {
+        if (Diagnostics != null && Active) WriteStatus();
+        if (homeReturn is { Submitted: true } && gbr.ReadLifestreamBusy() != false)
+            message += " 回服任务可能仍在执行，请在 Lifestream 中查看。";
+        homeReturn = null;
         bool wasTest = OneNode;
         bool alreadyFinished = !Active && EndedAt.HasValue;
         if (Active)
@@ -305,6 +361,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         if (wasTest) TestSucceeded = testPassed && kind == EventKind.Normal;
         if (detail != null) lastDiagnostic = detail;
         // A failed start or an idle /glh stop must not rewrite the previous run.
+        if (alreadyFinished || recordedInBag) Diagnostics?.Write($"[停止] {message}");
         if (alreadyFinished) { Status = message; return; }
         LastResult = message;
         if (recordedInBag) Status = message;
@@ -313,9 +370,10 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
 
     private void Change(Phase next, int delay = 0)
     {
+        if (State != next) Diagnostics?.Write($"[阶段] {State} → {next}");
         State = next;
         transferWatch = null;
-        nextTransferSample = 0;
+        nextTransferSample = nextTransferLog = 0;
         skipRequest = null;
         gatheringStarted = false;
         Waiting = false;
@@ -404,7 +462,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         if (Current != null)
         {
             if (!gbr.IsRunning) { skipRequest = null; return false; }
-            if (!gbr.CanPark || window.Busy || objects.LocalPlayer is not { IsCasting: false } ||
+            if (!gbr.CanPark || window.Busy || TransferInProgress(target) || objects.LocalPlayer is not { IsCasting: false } ||
                 travelCordial.AwaitingDebit(now, inventory.Capture)) return true;
             gbr.CancelNavigation();
             queue.SkipDispatched(target);
@@ -452,7 +510,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     // A paused visit has no pending action. Preserve the planner and its receipt history.
     private void CheckPause(long now)
     {
-        if (window.Dialog)
+        if (window.Dialog && homeReturn?.Submitted != true)
         { Stop("暂停期间出现确认框，已停止。请手动处理后重新开始。"); return; }
         if (gbr.IsRunning)
         { Stop("暂停期间 GBR 自动采集已开启，已停止。请检查 GBR 后重新开始。"); return; }
@@ -464,7 +522,8 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
                 targets.Target is { } target && (target.GameObjectId != v.ObjectId || target.BaseId != v.PointId) ||
                 objects.SearchById(v.ObjectId) is not { ObjectKind: ObjectKind.GatheringPoint } live ||
                 live.BaseId != v.PointId || LiveFrame == null || window.Snapshot(gbr.AutoGather, v.Targets) is not { } frame ||
-                !SessionClock.Unchanged(LiveFrame, frame) || inventory.Capture() is not { } bags || !v.Last.Matches(bags))
+                !SessionClock.Unchanged(LiveFrame, frame) || inventory.Capture() is not { } bags ||
+                !v.Last.Matches(bags))
             { Stop("暂停期间采集点、窗口或背包发生变化，已停止。请重新开始。"); return; }
         }
         else if (window.Visible || window.Gathering)
@@ -472,6 +531,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         if (!resumeRequested) return;
         resumeRequested = false;
         long duration = clock.Resume(now);
+        homeReturn?.Resume(duration);
         since += duration;
         lastAction += duration;
         due = now;
@@ -502,6 +562,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
     private void ReadPlayer(long now)
     {
         ReadServerClock(now);
+        liveTerritory = client.TerritoryType;
         var local = objects.LocalPlayer;
         Gp = (int)(local?.CurrentGp ?? 0);
         gpJob = player.ClassJob.RowId;
@@ -668,6 +729,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             Equipping = null;
             gearChoices = default;
             lastLive = lastScan = nextProbe = 0;
+            liveTerritory = 0;
             Startup = StartupStatus.Pending;
             Entries = []; Achievements = []; World = null; TestCandidate = null;
             serverClock = new();
@@ -700,6 +762,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         Transiting = State == Phase.Navigating && loading;
         if (loading)
         {
+            homeReturn?.Interrupt();
             if ((Active || visible) && now - lastLive >= 200)
             {
                 ReadServerClock(now);
@@ -745,6 +808,10 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             return;
         }
         if (BlockReason is { } blocked) { Stop(blocked); return; }
+        if (gbr.WatchingVnavLanding && State == Phase.Navigating && !gatheringStarted && !PauseRequested &&
+            Current?.Node.TerritoryId == client.TerritoryType && !condition[ConditionFlag.Diving] &&
+            !condition[ConditionFlag.Swimming] && !window.ScreenLoading && objects.LocalPlayer is { } local)
+            gbr.CheckVnavLanding(local.Position);
         if (now < due) return;
         due = now + 100;
         if (State == Phase.Navigating && !gatheringStarted && (window.Gathering || window.Visible))
@@ -758,7 +825,9 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             TickRepair(now);
             return;
         }
-        gbr.CheckSession();
+        // Navex plans the final walk itself. Leave transfers and underwater routes alone.
+        gbr.CheckSession(allowNavexLanding: Current?.Node.TerritoryId == client.TerritoryType &&
+            !condition[ConditionFlag.Diving] && !condition[ConditionFlag.Swimming]);
         if (Equipping is { } change) { CheckGearset(change, now); return; }
         if (Node is { } node && (player.ClassJob.RowId != (uint)node.Route.Node.Job ||
             client.TerritoryType != node.Route.Node.TerritoryId))
@@ -838,6 +907,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             if (State == Phase.Navigating)
             {
                 if (!gbr.IsRunning) { Stop("GBR 自动采集已关闭，采集已停止。请检查 GBR 后重新开始。"); return true; }
+                if (TransferInProgress(Current!)) { Stop("中转期间出现舍弃确认框，已停止。请手动处理。"); return true; }
                 gbr.CancelNavigation();
                 Current = null;
                 Change(Phase.Planning);
@@ -927,9 +997,50 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             use.Accepted ? EventKind.Normal : EventKind.Issue, $"UseAction({use.Dose.UseId}) = {use.Accepted}");
     }
 
+    private void CheckHomeWorld(HomeWorldReturn trip)
+    {
+        var home = player.HomeWorld;
+        var current = player.CurrentWorld;
+        var world = home.ValueNullable;
+        bool grouped = party.Length > 1 || party.IsAlliance ||
+            condition[ConditionFlag.ParticipatingInCrossWorldPartyOrAlliance];
+        bool ready = objects.LocalPlayer is { IsTargetable: true, IsCasting: false } local &&
+            local.HomeWorld.RowId == home.RowId && local.CurrentWorld.RowId == current.RowId &&
+            !window.ScreenLoading && !window.Busy && !window.Dialog && !window.TransferMenu &&
+            !window.Visible && !window.Gathering &&
+            condition.OnlyAny(ConditionFlag.NormalConditions, ConditionFlag.Mounted, ConditionFlag.Stealthed,
+                ConditionFlag.UsingFashionAccessory, ConditionFlag.OnFreeTrial);
+        var step = trip.Observe(Now, home.RowId, current.RowId, world?.DataCenter.RowId ?? 0,
+            current.ValueNullable?.DataCenter.RowId ?? 0, grouped, gbr.ReadLifestreamBusy(), ready);
+        switch (step)
+        {
+            case HomeWorldStep.Request:
+                gbr.CheckIdle();
+                string name = world!.Value.Name.ToString();
+                gbr.RequestHomeWorld(name);
+                Note($"正在通过 Lifestream 返回原服 · {name}");
+                break;
+            case HomeWorldStep.Arrived:
+                gbr.CheckIdle();
+                homeReturn = null;
+                Refresh();
+                Note("已返回原服，正在重新规划路线。");
+                break;
+            case HomeWorldStep.Stop:
+                Stop(trip.Error!);
+                break;
+            default:
+                Status = trip.Submitted ? "正在等待 Lifestream 完成回服。" : "正在等待角色可回服。";
+                break;
+        }
+    }
+
     private void Plan()
     {
         Waiting = false;
+        // Lifestream owns its confirmation windows. Do not start a gear change,
+        // repair or GBR navigation until we have confirmed arrival.
+        if (homeReturn is { } returning) { CheckHomeWorld(returning); return; }
         if (window.Dialog) { Stop("规划路线时出现确认框，已停止。请手动处理后重新开始。"); return; }
         if (window.Visible || window.Gathering) { Stop("规划路线时已进入采集，已停止。请关闭采集窗口后重新开始。"); return; }
         Startup = gbr.InspectDependencies();
@@ -1006,13 +1117,21 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         nextMovementSample = 0;
         lastPoint = 0;
         objectId = 0;
+        confirmingPointSince = null;
         lastAreaCheck = 0;
         nearbyPoint = false;
+        Diagnostics?.Write($"[导航] 区域 {r.Node.TerritoryId} · 站点 #{r.Node.BaseId} · 物品 #{r.Anchor.ItemId}");
         gbr.Navigate(r.Anchor.ItemId, 1, r.Node.BaseId);
         queue.Dispatched(r.Node.BaseId);
         Note($"前往采集点 · {r.Node.Territory} / {r.Node.Place} · {r.Anchor.Name}");
         Change(Phase.Navigating);
     }
+
+    // Stopping GBR cannot cancel a queued Lifestream teleport. Wait before
+    // skipping, replanning a timed route, pausing or switching to a repair.
+    private bool TransferInProgress(Route route) =>
+        IdyllshireTransferWatch.Applies(client.TerritoryType, route.Node.TerritoryId) &&
+        (window.TransferMenu || gbr.ReadLifestreamBusy() != false);
 
     private void Navigate(long now)
     {
@@ -1028,14 +1147,16 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             if (dependencies.Reason is { } reasonLoading) { Stop(reasonLoading); return; }
             if (dependencies.BlockedDestination(client.TerritoryType) == r.Node.TerritoryId)
             {
-                if (OneNode || !gbr.IsRunning) { Stop("前往途中与 Lifestream 断开，已停止。请检查 Lifestream 后重试。"); return; }
+                if (OneNode || !gbr.IsRunning || TransferInProgress(r))
+                { Stop("前往途中与 Lifestream 断开，已停止。请检查 Lifestream 后重试。"); return; }
                 gbr.CancelNavigation();
                 Current = null;
                 Change(Phase.Planning, 500);
                 return;
             }
         }
-        if (r.Trip != null && !window.Gathering && !window.Visible && !window.Busy)
+        bool transferring = TransferInProgress(r);
+        if (r.Trip != null && !transferring && !window.Gathering && !window.Visible && !window.Busy)
         {
             bool near = false;
             if (client.TerritoryType == r.Node.TerritoryId && objects.LocalPlayer is { } character)
@@ -1065,7 +1186,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         }
         else if (r.Trip != null) arrival.Check(r, now, true, false, false);
         if (!gbr.IsRunning) { Stop("GBR 自动采集已关闭，采集已停止。请检查 GBR 后重新开始。"); return; }
-        if (PauseRequested && gbr.CanPark && !window.Visible && !window.Gathering && !window.Dialog && !window.Busy)
+        if (PauseRequested && !transferring && gbr.CanPark && !window.Visible && !window.Gathering && !window.Dialog && !window.Busy)
         {
             gbr.Park();
             Current = null;
@@ -1073,7 +1194,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             Hold(now);
             return;
         }
-        if (checkAfterJobChange && !PauseRequested && player.ClassJob.RowId == (uint)r.Node.Job &&
+        if (checkAfterJobChange && !transferring && !PauseRequested && player.ClassJob.RowId == (uint)r.Node.Job &&
             gbr.CanPark && !window.Gathering && !window.Visible && !window.Busy && CheckNewJob(r)) return;
         if (targets.Target is { } obj)
         {
@@ -1095,10 +1216,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         if (now - since > 180000)
         {
             if (window.Gathering || window.Visible) { Stop("采集窗口已打开，但没能开始采集，已停止。请关闭窗口后重试。"); return; }
-            // Parking GBR cannot cancel Lifestream. A new station could race a late transfer.
-            if (IdyllshireTransferWatch.Applies(client.TerritoryType, r.Node.TerritoryId) &&
-                (window.TransferMenu || gbr.ReadLifestreamBusy() != false))
-            { Stop("田园郡中转超时 请检查 Lifestream 和水晶菜单。"); return; }
+            if (transferring) { Stop("田园郡中转超时，请检查 Lifestream 和水晶菜单。"); return; }
             if (OneNode) { Stop("长时间未能到达采集点，单点测试已停止。请检查移动路线后重试。"); return; }
             gbr.CancelNavigation();
             Visits.Record(r, now, 0, 0, "长时间未能到达", limit);
@@ -1109,7 +1227,8 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         }
         bool gathering = window.Gathering, visible = window.Visible, busy = window.Busy;
         bool blocked = gathering || visible || busy || PauseRequested;
-        if (CheckIdyllshireTransfer(r, now, blocked) || CheckMovement(r, now, blocked)) return;
+        if (CheckIdyllshireTransfer(r, now, blocked) || CheckMovement(r, now, blocked || transferring)) return;
+        if (transferring) { Status = "田园郡中转 · 等待进入龙堡内陆低地"; return; }
         CheckTravelCordial(r, now, gathering || visible, busy);
         if (!gathering || !visible || busy || !gbr.CanPark)
         {
@@ -1119,21 +1238,35 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         }
         if (client.TerritoryType != r.Node.TerritoryId || player.ClassJob.RowId != (uint)r.Node.Job ||
             window.Dialog || window.Snapshot(gbr.AutoGather) is not { Masterpiece: 0, Integrity: > 0 } f) return;
-        // Only use the short-lived pre-interaction target if the client cleared it and the same
-        // physical object is still present. A shard in the right territory is insufficient.
-        if (lastPoint == 0 || now - seenAt > 3500 ||
-            objects.SearchById(objectId) is not { ObjectKind: ObjectKind.GatheringPoint } live ||
-            live.BaseId != lastPoint)
-        { Stop("无法确认面前的采集点，已停止。请关闭采集窗口后重试。"); return; }
         if (f.Quick) { Stop("游戏内「快速采集」处于开启状态，已停止。请关闭快速采集后重试。"); return; }
         if (travelCordial.AwaitingDebit(now, inventory.Capture)) return;
-        uint point = lastPoint;
-        gbr.Park(point);
+        ulong interaction = window.InteractionObjectId(targets.Target?.GameObjectId,
+            lastPoint != 0 && now - seenAt <= 3500 ? objectId : 0);
+        if (OpenPoint(r.Node, interaction) is not { } live)
+        {
+            // The addon, interaction event and target can update on different frames.
+            if (confirmingPointSince == null)
+                Diagnostics?.Write($"[进点] 等待交互对象 · 站点 #{r.Node.BaseId} · 最近采集点 #{lastPoint} · 栏位 {f.Slots.Length}");
+            confirmingPointSince ??= now;
+            if (now - confirmingPointSince < 1500) { Status = "正在核对采集点"; return; }
+            Stop("无法确认面前的采集点，已停止。请关闭采集窗口后重试。",
+                detail: $"本站 #{r.Node.BaseId} · 选中目标 #{targets.Target?.BaseId} · 最近采集点 #{lastPoint} · 交互对象 {interaction:X}");
+            return;
+        }
+        uint point = live.BaseId;
+        ulong liveId = live.GameObjectId;
+        if (Diagnostics != null && objects.LocalPlayer is { } avatar)
+        {
+            var offset = avatar.Position - live.Position;
+            Diagnostics.Write($"[进点] 采集点 #{point} · 实际站位距采集点 {(offset with { Y = 0 }).Length():F1} 米" +
+                $" · 高差 {offset.Y:F1} 米 · 耐久 {f.Integrity}/{f.Max} · 栏位 {f.Slots.Length} · 交接 GBR");
+        }
+        gbr.Park(live);
         var bags = inventory.Capture() ?? throw new PluginMessageException("无法读取采集前的背包内容，已停止。请核对背包后重试。");
         discard.ObserveBags(bags);
         if (checkAfterJobChange && CheckGearAtPoint(bags)) return;
         Node = new Visit(r, point, bags, r.RegisteredTest ? 1 : selection!.Quota(r.Node.Job))
-            { StableSince = now, ObjectId = objectId };
+            { StableSince = now, ObjectId = liveId };
         LiveFrame = f;
         if (point != 0 && Visits.Used(point, now)) Node.Planner.Revisit = true;
         var detail = r.Sublime is { } goal ? $" · {goal.Source.Name} → {goal.Result.Name}" :
@@ -1157,12 +1290,28 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         lastAction = now;
     }
 
+    private IGameObject? OpenPoint(GatheringNode node, ulong id)
+    {
+        if (id == 0 || objects.LocalPlayer is not { } local ||
+            objects.SearchById(id) is not { ObjectKind: ObjectKind.GatheringPoint } point ||
+            point.GameObjectId != id || !GatheringDatabase.Matches(data.Excel, node, point.BaseId)) return null;
+        return InGatheringRange(point.Position - local.Position) ? point : null;
+    }
+
+    internal static bool InGatheringRange(System.Numerics.Vector3 offset) =>
+        offset.X * offset.X + offset.Z * offset.Z < 3.5f * 3.5f && MathF.Abs(offset.Y) < 3;
+
+    // A rain parasol can stay active while riding through Idyllshire. Mount
+    // and ornament transitions still block movement, as do all other busy flags.
+    internal static bool TransferConditionAllowed(ConditionFlag flag) =>
+        flag == ConditionFlag.UsingFashionAccessory || TravelCordial.Allowed(flag);
+
     private bool CheckIdyllshireTransfer(Route route, long now, bool blocked)
     {
         uint here = client.TerritoryType;
         if (!IdyllshireTransferWatch.Applies(here, route.Node.TerritoryId))
         {
-            if (here == IdyllshireTransferWatch.Hinterlands && transferWatch is { Failures: > 0 })
+            if (here == IdyllshireTransferWatch.Hinterlands && transferWatch != null)
                 Note("田园郡中转完成，已进入龙堡内陆低地。");
             transferWatch = null;
             return false;
@@ -1173,39 +1322,60 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             return false;
         }
         if (now < nextTransferSample) return false;
-        nextTransferSample = now + 500;
+        nextTransferSample = now + IdyllshireTransferWatch.SampleInterval;
+        bool trace = Diagnostics != null && now >= nextTransferLog;
+        if (trace) nextTransferLog = now + 5000;
         bool menu = window.TransferMenu;
         if (objects.LocalPlayer is not { IsCasting: false } local || window.ScreenLoading ||
             !menu && (!local.IsTargetable || condition.AsReadOnlySet() is not { Count: > 0 } flags ||
-                !flags.All(TravelCordial.Allowed)) ||
+                !flags.All(TransferConditionAllowed)) ||
             travelCordial.AwaitingDebit(now, inventory.Capture))
         {
+            if (trace) Diagnostics?.Write($"[中转] 等待角色可移动 · 过图 {window.ScreenLoading} · 菜单 {menu}" +
+                $" · 可选中 {objects.LocalPlayer?.IsTargetable} · 读条 {objects.LocalPlayer?.IsCasting} · 状态 {string.Join(",", condition.AsReadOnlySet())}");
             transferWatch?.Interrupt();
             return false;
         }
 
-        // Match GBR's nearest targetable aetheryte and its 3D interaction radius.
+        // Match GBR's nearest targetable aetheryte, including the last few
+        // yalms before it stops pathing and hands off to Lifestream.
         var position = local.Position;
+        System.Numerics.Vector3 crystal = default;
         float distance = float.PositiveInfinity;
         foreach (var obj in objects)
         {
             if (obj.ObjectKind != ObjectKind.Aetheryte || !obj.IsTargetable) continue;
             float d = System.Numerics.Vector3.Distance(position, obj.Position);
-            if (d < distance) distance = d;
+            if (d < distance) (distance, crystal) = (d, obj.Position);
         }
-        if (distance > IdyllshireTransferWatch.Radius)
+        if (!float.IsFinite(distance))
         {
+            if (trace) Diagnostics?.Write($"[中转] 等待可选中的以太之光 · 位置 {position}");
             transferWatch?.Interrupt();
             return false;
         }
         transferWatch ??= new();
-        var transfer = new TransferStatus(!gbr.CanPark, gbr.ReadLifestreamBusy(), gbr.Recovery?.MovementPending, menu);
+        var recovery = gbr.Recovery;
+        bool canApproach = distance > IdyllshireTransferWatch.NearRadius && !condition[ConditionFlag.InFlight] &&
+            !condition[ConditionFlag.Diving] && !condition[ConditionFlag.Swimming] && recovery?.CanApproach(crystal) == true;
+        var transfer = new TransferStatus(!gbr.CanPark, gbr.ReadLifestreamBusy(), recovery?.MovementPending, menu, canApproach);
         var step = transferWatch.Observe(now, position, distance, transfer);
+        if (trace || step != TransferStep.None)
+            Diagnostics?.Write($"[中转] {step} · 角色 {position} · 水晶 {crystal} · 距水晶 {distance:0.0} 米 · 高差 {crystal.Y - position.Y:0.00} 米" +
+                $" · GBR 忙碌 {transfer.GbrBusy} · Lifestream 忙碌 {transfer.LifestreamBusy} · 移动 {transfer.MovementPending} · 菜单 {menu} · 可靠近 {canApproach} · {gbr.Status}");
         if (step == TransferStep.None) return false;
 
         string life = transfer.LifestreamBusy switch { true => "忙碌", false => "空闲", null => "状态未知" };
         string detail = $"田园郡 → 龙堡内陆低地 · {route.Node.Place} #{route.Node.BaseId} · {Startup.NavigationSummary}" +
             $" · 距水晶 {distance:0.0} 米 · GBR 队列{(transfer.GbrBusy ? "忙碌" : "空闲")}（{gbr.Status}） · Lifestream {life}";
+        if (step is TransferStep.Approach or TransferStep.RouteToCrystal)
+        {
+            int attempt = step == TransferStep.RouteToCrystal ? transferWatch.GroundRoutes : transferWatch.Approaches;
+            bool sent = gbr.ApproachCrystal(position, crystal, attempt, now, out string result);
+            Note($"田园郡中转 · 距水晶 {distance:0.0} 米 · 第 {attempt} 次尝试 · {result}",
+                sent ? EventKind.Normal : EventKind.Issue, detail);
+            return true;
+        }
         if (step == TransferStep.Pending)
         {
             string pending = $"田园郡中转 · {transfer.BlockReason}";
@@ -1223,7 +1393,7 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
 
         // Navigate parks and verifies our existing GBR list before re-enabling it.
         // Keep the original dispatch deadline, timed window and retry budget.
-        string message = $"田园郡中转等待已满 {IdyllshireTransferWatch.Delay / 1000} 秒，重新派发 · 第 {transferWatch.Failures} 次重试";
+        string message = $"田园郡中转等待已满 {IdyllshireTransferWatch.RetryDelay(distance) / 1000} 秒，重新派发 · 第 {transferWatch.Failures} 次重试";
         log.Warning($"{message} {detail}");
         gbr.Navigate(route.Anchor.ItemId, 1, route.Node.BaseId);
         Note(message, EventKind.Issue, detail);
@@ -1395,6 +1565,16 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         RecordProgress(v);
         if (!window.Visible && !window.Gathering)
         {
+            if (v.WaitForOpening(null, now - since) && PointPresent(v))
+            {
+                ActionText = "正在等待采集窗口就绪";
+                return;
+            }
+            if (!v.Planner.HasActed)
+            {
+                Stop("首次操作前采集窗口已关闭，采集已停止，未舍弃本站物品。");
+                return;
+            }
             // Switching between Gathering and GatheringMasterpiece can hide both
             // windows briefly. The pending command still owns the transition.
             if (v.Pending is { Action.Step: Step.Open or Step.Back } switching && now - switching.SentAt < 2500)
@@ -1409,6 +1589,14 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         var f = window.Snapshot(gbr.AutoGather, v.Targets);
         if (f == null || f.Integrity <= 0 || f.Max < f.Integrity || f.Max > 20) return;
         if (f.Quick) { Stop("游戏内「快速采集」已启动，已停止。请关闭快速采集后重新开始。"); return; }
+        if (!v.Planner.HasActed && f.Masterpiece == 0 &&
+            window.InteractionObjectId(targets.Target?.GameObjectId, v.ObjectId) != v.ObjectId)
+        { Stop("采集点交互对象已改变，已停止。请关闭采集窗口后重试。"); return; }
+        if (v.WaitForOpening(f, now - since))
+        {
+            ActionText = "正在等待采集栏位就绪";
+            return;
+        }
         if (v.Waiting is { } waiting && !waiting.Matches(f, current))
         { Stop("等待技能时采集点或窗口发生变化，已停止。请关闭采集窗口后重试。"); return; }
         LiveFrame = f;
@@ -1591,6 +1779,8 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         }
         else if (!verified)
         {
+            Diagnostics?.Write($"[核验] 背包变化符合预期 {v.CanClean} · 已尝试 {string.Join(",", v.Planner.Attempted)}" +
+                $" · 已确认 {string.Join(",", v.Done)}");
             discard.ObserveBags(snapshot);
             discard.Cancel("无法确认本站背包变化，已保留本站物品。");
             if (OneNode)
@@ -1659,6 +1849,9 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
             string outcome = interrupted ? $"已舍弃 {Discarded} 件 · {discard.Status}" :
                 Discarded == 0 && actual == DiscardMode.Preview ? "清理仅预览，未舍弃" :
                 $"已舍弃 {Discarded} 件" + (ProtectedCount > 0 ? $"，保留 {ProtectedCount} 件，原因见「记录」" : "");
+            if (gained == 0 && !interrupted)
+                outcome = v.Closing != null ? "限时采集点已结束" : v.HiddenAbsent ? "本站未出现目标隐藏素材" :
+                    v.Reason ?? "未采到目标物品";
             Stop($"单点测试结束 · {result} · {outcome}", passed ? EventKind.Normal : EventKind.Issue, testPassed: passed);
             return;
         }
