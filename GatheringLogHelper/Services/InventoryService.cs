@@ -73,14 +73,33 @@ internal sealed partial class InventoryService(IClientState clientState, IPlayer
     ICondition condition, IFramework framework, IDataManager data, IGameGui gui, ISeStringEvaluator strings,
     IUnlockState unlocks) : IInventoryAccess
 {
+    private bool CanReadInventory => framework.IsInFrameworkUpdateThread && !framework.IsFrameworkUnloading &&
+        clientState.IsLoggedIn && playerState.IsLoaded && playerState.ContentId != 0 &&
+        !condition[ConditionFlag.BetweenAreas] && !condition[ConditionFlag.BetweenAreas51] &&
+        !condition[ConditionFlag.LoggingOut];
+
+    // Read the separate crystal pouch only for the start warning. It never enters a discard snapshot.
+    internal const int CrystalWarningThreshold = 9900;
+    internal unsafe string[]? NearlyFullCrystals(ulong character, IReadOnlyList<GatheringEntry> entries)
+    {
+        if (!CanReadInventory || playerState.ContentId != character) return null;
+        var manager = InventoryManager.Instance();
+        if (manager == null) return null;
+        var pouch = manager->GetInventoryContainer(InventoryType.Crystals);
+        if (pouch == null || !pouch->IsLoaded || pouch->Type != InventoryType.Crystals ||
+            pouch->GetSize() < 18 || pouch->Items == null) return null;
+
+        return NearlyFullCrystalNames(entries, id => manager->GetItemCountInContainer(id, InventoryType.Crystals));
+    }
+
+    internal static string[] NearlyFullCrystalNames(IReadOnlyList<GatheringEntry> entries, Func<uint, int> count) =>
+        entries.Where(e => e.ItemId is >= 2 and <= 19 && count(e.ItemId) >= CrystalWarningThreshold)
+            .OrderBy(e => e.ItemId).Select(e => e.Name).ToArray();
+
     // No native pointer may be retained across frames. A partially loaded bag is not an empty bag.
     public unsafe InventorySnapshot? Capture()
     {
-        if (!framework.IsInFrameworkUpdateThread || framework.IsFrameworkUnloading ||
-            !clientState.IsLoggedIn || !playerState.IsLoaded || playerState.ContentId == 0 ||
-            condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51] ||
-            condition[ConditionFlag.LoggingOut])
-            return null;
+        if (!CanReadInventory) return null;
 
         var cid = playerState.ContentId;
         var manager = InventoryManager.Instance();

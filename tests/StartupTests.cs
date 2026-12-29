@@ -1,6 +1,9 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Internal.Types.Manifest;
+using GatheringLogHelper.Core;
 using GatheringLogHelper.Integration;
+using GatheringLogHelper.Services;
+using GatheringLogHelper.UI;
 
 namespace GatheringLogHelper.Tests;
 
@@ -257,6 +260,45 @@ internal static class StartupTests
             "navigation takes precedence over conflict");
         Check((missingNav with { GbrIssue = "unavailable", Conflict = "busy" }).Reason == "unavailable",
             "GBR takes precedence");
+
+        var node = new GatheringNode(1, 1, GatheringJob.Miner, 0, 1, 1, "A", "B", NodeKind.Regular, []);
+        var shard = new GatheringEntry(2, 101, "火之碎晶", 1, false, false, false, [node]);
+        GatheringEntry[] entries =
+        [
+            shard with { ItemId = 19, Name = "水之晶簇", Gathered = true },
+            shard with { ItemId = 10099, Name = "无属性水晶" },
+            shard with { ItemId = 9, Name = "冰之水晶" },
+            shard
+        ];
+        Check(InventoryService.NearlyFullCrystalNames(entries, _ => 9899).Length == 0, "below 9900");
+        var full = InventoryService.NearlyFullCrystalNames(entries, item => item switch
+        {
+            2 => 9900, 9 => 9899, _ => 9999
+        });
+        Check(full.SequenceEqual(["火之碎晶", "水之晶簇"]),
+            "warn at 9900 and 9999, including missing and registered crystals but excluding ordinary items");
+        Check(InventoryService.NearlyFullCrystalNames(entries, _ => 9998).Length == 3,
+            "warn between the threshold and the cap");
+        var profile = new Preferences();
+        var auto = new MainWindow.StartRequest(profile, 1, DiscardMode.Preview, null, null);
+        Check(!auto.CanStart(() => full) && !auto.CanStart(() => []) && auto.CrystalNotice is { } notice &&
+              notice.Contains("9900") && notice.Contains("9999") && full.All(name => notice.Contains(name)),
+            "a pending warning waits for the user even if stock changes");
+        auto.ConfirmCrystals();
+        Check(auto.CanStart(() => full), "confirming once allows this start without a second prompt");
+        var route = new Route(node, shard, [shard], 0, 0);
+        var test = new MainWindow.StartRequest(profile, 1, DiscardMode.Full, route, new FirstRunGuide(profile, 1));
+        Check(!test.CanStart(() => full), "the next click checks again, including guide tests");
+        test.ConfirmCrystals();
+        Check(test.CanStart(() => full) && test.Test == route && test.Mode == DiscardMode.Full &&
+              profile.DiscardForRun() == DiscardMode.Preview, "confirmation preserves test-only disposal");
+        Check(new MainWindow.StartRequest(profile, 1, DiscardMode.Preview, null, null).CanStart(() => []),
+            "all crystals below threshold starts immediately");
+        var unreadablePouch = new MainWindow.StartRequest(profile, 1, DiscardMode.Preview, null, null);
+        Check(!unreadablePouch.CanStart(() => null) && unreadablePouch.CrystalNotice!.Contains("无法读取"),
+            "an unreadable pouch is not reported as empty or full");
+        unreadablePouch.ConfirmCrystals();
+        Check(unreadablePouch.CanStart(() => null), "the advisory can be dismissed for this request");
         Console.WriteLine($"PASS: {count} startup checks.");
     }
 }

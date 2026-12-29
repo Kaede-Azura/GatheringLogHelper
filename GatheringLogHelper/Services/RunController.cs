@@ -222,6 +222,8 @@ internal sealed partial class RunController(IClientState client, IPlayerState pl
         ActionText = "";
     }
 
+    internal string[]? CheckCrystals() => inventory.NearlyFullCrystals(Character, Entries);
+
     public void Start(Preferences profile, DiscardMode mode, Route? test = null,
         Preferences? guideDraft = null)
     {

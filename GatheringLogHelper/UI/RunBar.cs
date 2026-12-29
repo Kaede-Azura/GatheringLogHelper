@@ -460,6 +460,7 @@ internal sealed partial class MainWindow
         try
         {
             if(!show)return;
+            CrystalWarning();
             var at=ImGui.GetWindowPos();
             if(ImGui.IsWindowAppearing())
             {

@@ -21,6 +21,10 @@ internal static class CatalogTests
               rows.DistinctBy(e => e.ItemId).Count() == 808, $"Expected 808 distinct items, got {rows.Length}");
         Check(rows.All(e => e.GatheringItemId is > 0 and < 10000 && e.Nodes.Count > 0 && e.Name.Length > 0),
             "Invalid notebook row, special task or missing location");
+        var fullCrystals = InventoryService.NearlyFullCrystalNames(rows, _ => 9900);
+        Check(fullCrystals.Length == 18 && fullCrystals.Count(n => n.EndsWith("碎晶")) == 6 &&
+              fullCrystals.Count(n => n.EndsWith("水晶")) == 6 && fullCrystals.Count(n => n.EndsWith("晶簇")) == 6,
+            "Crystal warning should cover all 18 elemental shards, crystals and clusters");
         Check(rows.Count(e => e.Shared) == 90 &&
               rows.Count(e => !e.Shared && e.Job == GatheringJob.Miner) == 288 &&
               rows.Count(e => !e.Shared && e.Job == GatheringJob.Botanist) == 430, "Job coverage");

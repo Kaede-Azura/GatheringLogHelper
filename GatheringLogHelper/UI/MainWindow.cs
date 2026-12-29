@@ -34,8 +34,24 @@ internal sealed partial class MainWindow(RunController run, Action save,
         StartRequested = new(p, run.Character, mode, test, guide);
     }
 
-    private sealed record StartRequest(Preferences Profile, ulong Character, DiscardMode Mode,
-        Route? Test, FirstRunGuide? Guide);
+    internal sealed record StartRequest(Preferences Profile, ulong Character, DiscardMode Mode,
+        Route? Test, FirstRunGuide? Guide)
+    {
+        // null until checked, empty when clear or explicitly confirmed for this request.
+        internal string? CrystalNotice { get; private set; }
+        internal bool CanStart(Func<string[]?> checkCrystals)
+        {
+            CrystalNotice ??= checkCrystals() switch
+            {
+                null => "暂时无法读取水晶栏。",
+                [] => "",
+                var full => $"以下水晶持有量 ≥ {InventoryService.CrystalWarningThreshold}（上限 9999）\n" +
+                    string.Join('\n', full.Chunk(4).Select(line => string.Join("、", line)))
+            };
+            return CrystalNotice.Length == 0;
+        }
+        internal void ConfirmCrystals() => CrystalNotice = "";
+    }
     private StartRequest? StartRequested;
 
     // Consume on the framework thread. A closed guide or a different character
@@ -48,14 +64,55 @@ internal sealed partial class MainWindow(RunController run, Action save,
             return;
         }
         if (StartRequested is not { } request) return;
-        StartRequested = null;
-        if (cid != request.Character || cid != run.Character || !ReferenceEquals(profile, request.Profile) ||
+        if (!Visible || cid != request.Character || cid != run.Character || !ReferenceEquals(profile, request.Profile) ||
             !ReferenceEquals(guide, request.Guide) || run.Active || run.Equipping != null || EquipRequested != null ||
-            (guide == null ? !profile.GuideCompleted : request.Test == null || !guide.CanTest(profile, cid))) return;
+            (request.Test == null && request.Mode != profile.DiscardForRun()) ||
+            (guide == null ? !profile.GuideCompleted : request.Test == null || !guide.CanTest(profile, cid)))
+        {
+            StartRequested = null;
+            return;
+        }
+        if (!request.CanStart(run.CheckCrystals)) return;
         Reset(keepGuide: guide != null);
         run.Start(profile, request.Mode, request.Test, guide?.Draft);
         if (run.Active && profile.AutoMini && guide == null) Minimize();
     }
+
+    private void CrystalWarning()
+    {
+        const string title = "水晶容量提醒###glh-crystal-warning";
+        var request = StartRequested;
+        if (request?.CrystalNotice is { Length: > 0 } && !ImGui.IsPopupOpen(title))
+            ImGui.OpenPopup(title);
+        if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings))
+            return;
+        try
+        {
+            if (request?.CrystalNotice is not { Length: > 0 } notice)
+            {
+                ImGui.CloseCurrentPopup();
+                return;
+            }
+            ImGui.TextColored(Warn, notice);
+            ImGui.TextUnformatted("水晶已满可能影响笔记登记或采集点刷新。");
+            ImGui.Spacing();
+            if (Button("取消", false, 130 * U) || ImGui.IsKeyPressed(ImGuiKey.Escape))
+            {
+                StartRequested = null;
+                ImGui.CloseCurrentPopup();
+                return;
+            }
+            if (ImGui.IsWindowAppearing()) ImGui.SetItemDefaultFocus();
+            ImGui.SameLine();
+            if (Button("继续采集", true, 150 * U))
+            {
+                request.ConfirmCrystals();
+                ImGui.CloseCurrentPopup();
+            }
+        }
+        finally { ImGui.EndPopup(); }
+    }
+
     private int page;
     private bool folded;
     private Vector2 restoreSize;
@@ -146,6 +203,7 @@ internal sealed partial class MainWindow(RunController run, Action save,
         try
         {
             if (!draw) return;
+            CrystalWarning();
             var origin=ImGui.GetWindowPos();
             var area=ImGui.GetWindowSize();
             var wasFolded=folded;
